@@ -1,6 +1,17 @@
 import gradio as gr
-import spaces
 import uvicorn
+
+try:
+    import spaces
+except ImportError:
+    class _NoOpSpaces:
+        @staticmethod
+        def GPU(fn=None, **_kwargs):
+            if fn is None:
+                return lambda f: f
+            return fn
+
+    spaces = _NoOpSpaces()
 
 from main import app
 

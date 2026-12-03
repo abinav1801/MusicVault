@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import static_ffmpeg
 import yt_dlp
 from spotify_scraper import SpotifyClient
 from telegram import Audio, Bot, Document, Message, Update
@@ -19,10 +18,16 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from auth import TELEGRAM_CHANNEL_ID, supabase
 
-# Register static-ffmpeg binaries on PATH for non-root containers (e.g., Hugging Face Spaces)
-static_ffmpeg.add_paths()
-
 logger = logging.getLogger("music_vault.importer")
+
+try:
+    import static_ffmpeg
+
+    # Register static-ffmpeg binaries on PATH for non-root containers (e.g., Hugging Face Spaces)
+    if not shutil.which("ffmpeg"):
+        static_ffmpeg.add_paths()
+except Exception as exc:
+    logger.warning("static_ffmpeg setup skipped (%s); using system ffmpeg if available", exc)
 
 TEMP_BASE_DIR = "/tmp" if Path("/tmp").exists() else tempfile.gettempdir()
 
