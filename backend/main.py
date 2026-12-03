@@ -18,6 +18,7 @@ from importer import (
     BATCH_SIZE,
     chunk_tracks,
     extract_audio_from_message,
+    normalize_track_key,
     parse_import_request_sync,
     register_importer_handlers,
     run_batched_import,
@@ -38,10 +39,41 @@ _tg_file_cache_lock = asyncio.Lock()
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
+def is_channel_duplicate_sync(
+    file_unique_id: str,
+    title: str,
+    artist: str,
+    duration: int,
+) -> bool:
+    """Check Supabase for an existing track by file_unique_id or normalized (title, artist) + duration (±2s)."""
+    resp = (
+        supabase.table("songs")
+        .select("id, file_unique_id, title, artist, duration")
+        .execute()
+    )
+    rows = getattr(resp, "data", None) or []
+    incoming_key = normalize_track_key(title, artist)
+    incoming_dur = int(duration or 0)
+
+    for row in rows:
+        if file_unique_id and row.get("file_unique_id") == file_unique_id:
+            return True
+
+        row_key = normalize_track_key(
+            str(row.get("title") or ""), str(row.get("artist") or "")
+        )
+        if incoming_key[0] and row_key == incoming_key:
+            row_dur = int(row.get("duration") or 0)
+            if abs(row_dur - incoming_dur) <= 2:
+                return True
+
+    return False
+
+
 async def handle_channel_audio_post(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Auto-upsert any audio posted or forwarded into TELEGRAM_CHANNEL_ID."""
+    """Auto-upsert any non-duplicate audio posted or forwarded into TELEGRAM_CHANNEL_ID."""
     msg = update.channel_post or update.effective_message
     if not msg:
         return
@@ -51,6 +83,22 @@ async def handle_channel_audio_post(
         return
 
     try:
+        is_dup = await asyncio.to_thread(
+            is_channel_duplicate_sync,
+            meta["file_unique_id"],
+            meta["title"],
+            meta["artist"],
+            meta["duration"],
+        )
+        if is_dup:
+            logger.info(
+                "Skipping duplicate channel audio: %s - %s (%s)",
+                meta["title"],
+                meta["artist"],
+                meta["file_unique_id"],
+            )
+            return
+
         await asyncio.to_thread(
             upsert_song_to_supabase,
             title=meta["title"],

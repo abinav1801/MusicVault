@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import static_ffmpeg
 import yt_dlp
@@ -48,6 +48,91 @@ class TrackRequest:
     title_hint: Optional[str] = None
     artist_hint: Optional[str] = None
     cover_hint: Optional[str] = None
+
+
+_SUFFIX_NOISE_RE = re.compile(
+    r"\s*[\(\[](?:"
+    r"official\s*(?:music\s*)?(?:audio|video|lyric\s*video|visualizer)"
+    r"|lyrics?(?:\s*video)?"
+    r"|audio|video|visualizer"
+    r"|hd|4k|hq|explicit|clean"
+    r"|remaster(?:ed)?(?:\s*\d{4})?"
+    r")[\)\]]",
+    re.IGNORECASE,
+)
+_TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*topic$", re.IGNORECASE)
+_YT_ID_RE = re.compile(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})")
+
+
+def _clean_text_part(value: str) -> str:
+    cleaned = _SUFFIX_NOISE_RE.sub("", value or "")
+    cleaned = _TOPIC_SUFFIX_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    return cleaned
+
+
+def normalize_track_key(title: str, artist: str) -> Tuple[str, str]:
+    """Normalize (title, artist) by lowercasing, trimming, and stripping media suffixes."""
+    return (_clean_text_part(title), _clean_text_part(artist))
+
+
+def _extract_source_id(query_or_url: str) -> Optional[str]:
+    if not query_or_url:
+        return None
+    yt_match = _YT_ID_RE.search(query_or_url)
+    if yt_match:
+        return yt_match.group(1)
+    sp_match = SPOTIFY_URL_RE.search(query_or_url)
+    if sp_match:
+        return sp_match.group(0).rstrip("/").split("/")[-1]
+    return None
+
+
+def find_existing_song_sync(track: TrackRequest) -> Optional[Dict[str, Any]]:
+    """Query Supabase songs table for an existing track matching normalized (title, artist) or source ID/URL."""
+    resp = supabase.table("songs").select("*").execute()
+    rows = getattr(resp, "data", None) or []
+    if not rows:
+        return None
+
+    source_id = _extract_source_id(track.query_or_url)
+    raw_url = track.query_or_url.strip() if track.query_or_url.startswith("http") else None
+
+    title_hint = (track.title_hint or "").strip()
+    artist_hint = (track.artist_hint or "").strip()
+    norm_title, norm_artist = normalize_track_key(title_hint, artist_hint)
+
+    # Support plain-text "Artist - Title" or "Title - Artist" queries when artist_hint is absent
+    dash_pair_a: Optional[Tuple[str, str]] = None
+    dash_pair_b: Optional[Tuple[str, str]] = None
+    if title_hint and not artist_hint and " - " in title_hint:
+        left, right = title_hint.split(" - ", 1)
+        dash_pair_a = normalize_track_key(right, left)
+        dash_pair_b = normalize_track_key(left, right)
+
+    for row in rows:
+        if source_id and (
+            row.get("source_id") == source_id
+            or row.get("telegram_file_id") == source_id
+            or row.get("file_unique_id") == source_id
+        ):
+            return row
+        if raw_url and row.get("source_url") == raw_url:
+            return row
+
+        row_key = normalize_track_key(str(row.get("title") or ""), str(row.get("artist") or ""))
+        if norm_title and norm_artist:
+            if row_key == (norm_title, norm_artist):
+                return row
+        elif norm_title:
+            if row_key[0] == norm_title:
+                return row
+            if dash_pair_a and row_key == dash_pair_a:
+                return row
+            if dash_pair_b and row_key == dash_pair_b:
+                return row
+
+    return None
 
 
 def chunk_tracks(
@@ -419,6 +504,7 @@ async def run_batched_import(
     total_tracks = len(tracks)
     total_batches = len(batches)
     succeeded = 0
+    skipped_duplicates = 0
     failed: List[str] = []
 
     async with _import_semaphore:
@@ -438,6 +524,26 @@ async def run_batched_import(
             for item_idx, track in enumerate(batch, start=1):
                 processed_count += 1
                 label = track.title_hint or track.query_or_url
+                title_display = track.title_hint or track.query_or_url
+                artist_display = track.artist_hint or "Unknown Artist"
+
+                try:
+                    existing = await asyncio.to_thread(find_existing_song_sync, track)
+                except Exception as exc:
+                    logger.warning("Pre-download duplicate check failed for %s: %s", label, exc)
+                    existing = None
+
+                if existing:
+                    dup_title = existing.get("title") or title_display
+                    dup_artist = existing.get("artist") or artist_display
+                    logger.info("Skipping duplicate: %s - %s", dup_title, dup_artist)
+                    skipped_duplicates += 1
+                    await _safe_edit_status(
+                        status_msg,
+                        f"[Batch {batch_idx}/{total_batches} • {processed_count}/{total_tracks}] "
+                        f"Skipping duplicate: {dup_title} - {dup_artist}",
+                    )
+                    continue
 
                 await _safe_edit_status(
                     status_msg,
@@ -499,18 +605,27 @@ async def run_batched_import(
                 await _safe_edit_status(status_msg, cooldown_msg)
                 await asyncio.sleep(BATCH_COOLDOWN_SECONDS)
 
-        summary = f"Import complete: {succeeded}/{total_tracks} track(s) added to Music Vault."
+        summary = (
+            f"Import complete: {succeeded}/{total_tracks} track(s) added to Music Vault"
+            f" ({skipped_duplicates} duplicate(s) skipped)."
+        )
         if failed:
             preview_errors = "\n".join(failed[:5])
             summary += f"\n\nFailed ({len(failed)}):\n{preview_errors}"
 
         await _safe_edit_status(status_msg, summary)
-        logger.info("Batched import finished: %d/%d succeeded", succeeded, total_tracks)
+        logger.info(
+            "Batched import finished: %d/%d succeeded, %d duplicate(s) skipped",
+            succeeded,
+            total_tracks,
+            skipped_duplicates,
+        )
 
     return {
         "total_tracks": total_tracks,
         "total_batches": total_batches,
         "succeeded": succeeded,
+        "skipped_duplicates": skipped_duplicates,
         "failed": failed,
         "summary": summary,
     }
