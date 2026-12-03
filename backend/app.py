@@ -1,10 +1,20 @@
 import gradio as gr
+import spaces
 import uvicorn
 
 from main import app
 
+
+@spaces.GPU
+def _gpu_warmup() -> str:
+    return "ready"
+
+
 with gr.Blocks(title="Music Vault API") as demo:
     gr.Markdown("# Music Vault\n\nMusic Vault API is running")
+    warmup_btn = gr.Button("Warmup", visible=False)
+    warmup_status = gr.Textbox(visible=False)
+    warmup_btn.click(_gpu_warmup, inputs=None, outputs=warmup_status)
 
 app = gr.mount_gradio_app(app, demo, path="/ui")
 
