@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import math
 import os
@@ -30,6 +31,36 @@ except Exception as exc:
     logger.warning("static_ffmpeg setup skipped (%s); using system ffmpeg if available", exc)
 
 TEMP_BASE_DIR = "/tmp" if Path("/tmp").exists() else tempfile.gettempdir()
+YOUTUBE_COOKIES_PATH = Path(TEMP_BASE_DIR) / "yt_cookies.txt"
+
+
+def _resolve_youtube_cookiefile() -> Optional[str]:
+    """Decode YOUTUBE_COOKIES_B64 (or YOUTUBE_COOKIES) into /tmp/yt_cookies.txt if set."""
+    raw_b64 = (os.environ.get("YOUTUBE_COOKIES_B64") or "").strip()
+    raw_plain = (os.environ.get("YOUTUBE_COOKIES") or "").strip()
+
+    if not raw_b64 and not raw_plain:
+        return None
+
+    try:
+        if raw_b64:
+            decoded_bytes = base64.b64decode(raw_b64)
+            cookie_text = decoded_bytes.decode("utf-8", errors="replace")
+        else:
+            cookie_text = raw_plain
+
+        if not cookie_text.strip():
+            return None
+
+        YOUTUBE_COOKIES_PATH.write_text(cookie_text, encoding="utf-8")
+        return str(YOUTUBE_COOKIES_PATH)
+    except Exception as exc:
+        logger.warning("Failed to decode YouTube cookies env var: %s", exc)
+        return None
+
+
+# Initialize cookies file on startup if configured
+_resolve_youtube_cookiefile()
 
 BATCH_SIZE = 25
 BATCH_COOLDOWN_SECONDS = 60
@@ -326,12 +357,16 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
 
 def _expand_youtube_sync(url: str) -> List[TrackRequest]:
     """Expand a full YouTube video or playlist URL without truncating tracks."""
-    ydl_opts = {
+    ydl_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "cachedir": False,
         "extract_flat": "in_playlist",
     }
+    cookie_file = _resolve_youtube_cookiefile()
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
 
@@ -423,6 +458,7 @@ def _find_ffmpeg_location() -> Optional[str]:
 def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
     """Probe duration/metadata, then download as a 192kbps MP3 strictly inside temp_dir (/tmp)."""
     ffmpeg_loc = _find_ffmpeg_location()
+    cookie_file = _resolve_youtube_cookiefile()
     probe_opts: Dict[str, Any] = {
         "format": "bestaudio/best",
         "cachedir": False,
@@ -431,6 +467,8 @@ def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
         "no_warnings": True,
         "default_search": "ytsearch1",
     }
+    if cookie_file:
+        probe_opts["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(probe_opts) as ydl:
         info = ydl.extract_info(track.query_or_url, download=False)
@@ -489,6 +527,8 @@ def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
     }
     if ffmpeg_loc:
         ydl_opts["ffmpeg_location"] = ffmpeg_loc
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         dl_info = ydl.extract_info(target_url, download=True)
