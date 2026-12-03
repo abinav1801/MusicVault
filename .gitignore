@@ -1,0 +1,28 @@
+# Environment & Secrets
+.env
+.env.*
+
+# Dependencies
+node_modules/
+
+# Python virtual environments & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Expo & Frontend builds
+.expo/
+frontend/dist/
+
+# Android build artifacts
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/android/app/.cxx/
+mobile/android/local.properties
+android/.gradle/
+android/app/build/
+
+# OS & Logs
+.DS_Store
+*.log

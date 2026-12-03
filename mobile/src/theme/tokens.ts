@@ -1,0 +1,61 @@
+export const colors = {
+  primary: '#1DB954',
+  onPrimary: '#000000',
+  primaryContainer: '#168F41',
+  onPrimaryContainer: '#111111',
+  secondary: '#282828',
+  onSecondary: '#FFFFFF',
+  surface: '#121212',
+  onSurface: '#FFFFFF',
+  surfaceContainerLow: '#181818',
+  surfaceContainer: '#242424',
+  surfaceContainerHigh: '#2E2E2E',
+  onSurfaceVariant: '#B3B3B3',
+  outline: '#727272',
+  outlineVariant: '#2A2A2A',
+  error: '#FF5449',
+  onError: '#000000',
+  catPop: '#B01070',
+  catHiphop: '#A34E05',
+  catRock: '#C41829',
+  catClassical: '#6E4D8A',
+  catTamil: '#1E3264',
+  catEnglish: '#0E6B05',
+  catHindi: '#B80D48',
+  catLofi: '#356073',
+  catJazz: '#8A1E75',
+  catPodcasts: '#006450',
+} as const;
+
+export const radius = {
+  sm: 4,
+  default: 8,
+  md: 12,
+  lg: 16,
+  xl: 24,
+  full: 9999,
+} as const;
+
+export const spacing = {
+  gutterXs: 4,
+  gutterSm: 8,
+  gutterMd: 16,
+  gutterLg: 24,
+  gutterXl: 32,
+  section: 24,
+  pageMargin: 16,
+} as const;
+
+export const typography = {
+  displayLg: { fontSize: 36, lineHeight: 42, letterSpacing: -0.75, fontWeight: '800' as const },
+  displayLgMobile: { fontSize: 28, lineHeight: 34, letterSpacing: -0.5, fontWeight: '800' as const },
+  headlineLg: { fontSize: 24, lineHeight: 30, letterSpacing: -0.4, fontWeight: '700' as const },
+  headlineMd: { fontSize: 20, lineHeight: 26, letterSpacing: -0.25, fontWeight: '700' as const },
+  titleLg: { fontSize: 18, lineHeight: 24, letterSpacing: -0.15, fontWeight: '700' as const },
+  titleMd: { fontSize: 15, lineHeight: 20, letterSpacing: 0, fontWeight: '600' as const },
+  bodyMd: { fontSize: 14, lineHeight: 20, letterSpacing: 0, fontWeight: '400' as const },
+  bodySm: { fontSize: 13, lineHeight: 18, letterSpacing: 0, fontWeight: '400' as const },
+  labelLg: { fontSize: 14, lineHeight: 18, letterSpacing: 0.1, fontWeight: '600' as const },
+  labelMd: { fontSize: 12, lineHeight: 16, letterSpacing: 0.2, fontWeight: '600' as const },
+  labelSm: { fontSize: 11, lineHeight: 14, letterSpacing: 0.25, fontWeight: '500' as const },
+} as const;
