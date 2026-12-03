@@ -3,19 +3,24 @@ import logging
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Dict, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from telegram import Update
+from pydantic import BaseModel
+from telegram import Bot, Update
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 from auth import TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL_ID, supabase, verify_approved_user
 from importer import (
+    BATCH_SIZE,
+    chunk_tracks,
     extract_audio_from_message,
+    parse_import_request_sync,
     register_importer_handlers,
+    run_batched_import,
     upsert_song_to_supabase,
 )
 
@@ -97,6 +102,8 @@ async def lifespan(app: FastAPI):
     else:
         logger.warning("TELEGRAM_BOT_TOKEN is not set; Telegram polling disabled.")
 
+    app.state.tg_app = tg_app
+
     try:
         yield
     finally:
@@ -150,6 +157,65 @@ async def list_tracks(
 
     tracks = await asyncio.to_thread(_query_songs)
     return {"tracks": tracks, "count": len(tracks)}
+
+
+class ImportRequest(BaseModel):
+    query: Optional[str] = None
+    url: Optional[str] = None
+    songs: Optional[List[str]] = None
+
+
+@app.post("/import")
+async def import_playlist_or_songs(
+    payload: ImportRequest,
+    background_tasks: BackgroundTasks,
+    _user: Dict[str, Any] = Depends(verify_approved_user),
+) -> Dict[str, Any]:
+    """Queue a full playlist or song list for non-blocking batched background import."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Telegram bot/channel configuration is missing",
+        )
+
+    raw_text = (payload.url or payload.query or "").strip()
+    if not raw_text and payload.songs:
+        raw_text = "\n".join(s.strip() for s in payload.songs if s and s.strip())
+
+    if not raw_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide 'url', 'query', or 'songs' to import",
+        )
+
+    try:
+        tracks = await asyncio.to_thread(parse_import_request_sync, raw_text)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to parse import request: {exc}",
+        ) from exc
+
+    if not tracks:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No playable tracks found in import request",
+        )
+
+    batches = chunk_tracks(tracks, BATCH_SIZE)
+    total_tracks = len(tracks)
+    total_batches = len(batches)
+
+    tg_app: Optional[Application] = getattr(app.state, "tg_app", None)
+    bot = tg_app.bot if tg_app is not None else Bot(token=TELEGRAM_BOT_TOKEN)
+    background_tasks.add_task(run_batched_import, bot, tracks)
+
+    return {
+        "status": "queued",
+        "total_tracks": total_tracks,
+        "total_batches": total_batches,
+        "batch_size": BATCH_SIZE,
+    }
 
 
 async def _resolve_telegram_file(
