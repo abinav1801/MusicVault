@@ -11,17 +11,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from telegram import Bot, Update
+from telegram.error import TelegramError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 from auth import TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL_ID, supabase, verify_approved_user
 from importer import (
     BATCH_SIZE,
+    cancel_active_imports,
     chunk_tracks,
     extract_audio_from_message,
     normalize_track_key,
     parse_import_request_sync,
     register_importer_handlers,
-    run_batched_import,
+    schedule_import_task,
     upsert_song_to_supabase,
 )
 
@@ -155,6 +157,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await cancel_active_imports()
         if tg_app:
             try:
                 if tg_app.updater and tg_app.updater.running:
@@ -256,13 +259,89 @@ async def import_playlist_or_songs(
 
     tg_app: Optional[Application] = getattr(app.state, "tg_app", None)
     bot = tg_app.bot if tg_app is not None else Bot(token=TELEGRAM_BOT_TOKEN)
-    background_tasks.add_task(run_batched_import, bot, tracks)
+
+    async def _run_tracked_import() -> None:
+        task = schedule_import_task(bot, tracks)
+        await task
+
+    background_tasks.add_task(_run_tracked_import)
 
     return {
         "status": "queued",
         "total_tracks": total_tracks,
         "total_batches": total_batches,
         "batch_size": BATCH_SIZE,
+    }
+
+
+@app.delete("/songs/unknown-artist")
+async def delete_unknown_artist_songs(
+    _user: Dict[str, Any] = Depends(verify_approved_user),
+) -> Dict[str, Any]:
+    """Delete Supabase songs with missing/'Unknown Artist' and remove their Telegram posts if tracked."""
+
+    def _find_unknown_rows() -> List[Dict[str, Any]]:
+        resp = supabase.table("songs").select("*").execute()
+        rows = getattr(resp, "data", None) or []
+        matched: List[Dict[str, Any]] = []
+        for row in rows:
+            artist_val = (row.get("artist") or "").strip()
+            if not artist_val or artist_val.lower() == "unknown artist":
+                matched.append(row)
+        return matched
+
+    rows_to_delete = await asyncio.to_thread(_find_unknown_rows)
+    if not rows_to_delete:
+        return {
+            "status": "ok",
+            "deleted_songs": 0,
+            "deleted_telegram_messages": 0,
+        }
+
+    tg_app: Optional[Application] = getattr(app.state, "tg_app", None)
+    bot: Optional[Bot] = (
+        tg_app.bot
+        if tg_app is not None
+        else (Bot(token=TELEGRAM_BOT_TOKEN) if TELEGRAM_BOT_TOKEN else None)
+    )
+
+    deleted_tg_messages = 0
+    if bot and TELEGRAM_CHANNEL_ID:
+        for row in rows_to_delete:
+            msg_id = row.get("message_id")
+            if msg_id is None:
+                continue
+            try:
+                await bot.delete_message(
+                    chat_id=TELEGRAM_CHANNEL_ID,
+                    message_id=int(msg_id),
+                )
+                deleted_tg_messages += 1
+            except TelegramError as exc:
+                logger.warning(
+                    "Could not delete Telegram message %s: %s", msg_id, exc
+                )
+
+    ids_to_delete = [row["id"] for row in rows_to_delete if row.get("id")]
+
+    def _delete_song_rows() -> int:
+        if not ids_to_delete:
+            return 0
+        resp = supabase.table("songs").delete().in_("id", ids_to_delete).execute()
+        deleted = getattr(resp, "data", None)
+        return len(deleted) if isinstance(deleted, list) else len(ids_to_delete)
+
+    deleted_songs = await asyncio.to_thread(_delete_song_rows)
+    logger.info(
+        "Deleted %d Unknown Artist song(s) and %d Telegram message(s)",
+        deleted_songs,
+        deleted_tg_messages,
+    )
+
+    return {
+        "status": "ok",
+        "deleted_songs": deleted_songs,
+        "deleted_telegram_messages": deleted_tg_messages,
     }
 
 

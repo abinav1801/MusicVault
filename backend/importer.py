@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yt_dlp
 from spotify_scraper import SpotifyClient
@@ -33,12 +33,48 @@ TEMP_BASE_DIR = "/tmp" if Path("/tmp").exists() else tempfile.gettempdir()
 
 BATCH_SIZE = 25
 BATCH_COOLDOWN_SECONDS = 60
+MAX_TRACK_DURATION_SECONDS = 720  # 12 minutes
 DEFAULT_COVER_URL = (
     "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=500&auto=format&fit=crop&q=60"
 )
 
-# Process one import request at a time
+# Process one import request at a time and track active tasks for instant shutdown cancellation
 _import_semaphore = asyncio.Semaphore(1)
+_active_import_tasks: Set[asyncio.Task[Any]] = set()
+
+
+class OversizedTrackError(Exception):
+    """Raised when a YouTube match exceeds MAX_TRACK_DURATION_SECONDS."""
+
+
+def strip_topic_suffix(name: Optional[str]) -> str:
+    return _TOPIC_SUFFIX_RE.sub("", (name or "")).strip()
+
+
+def parse_artist_and_title(
+    raw_title: str,
+    raw_artist: Optional[str] = None,
+    uploader: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Resolve clean (title, artist), parsing 'Artist - Title' when artist is missing."""
+    title_clean = (raw_title or "").strip() or "Unknown Title"
+    artist_clean = strip_topic_suffix(raw_artist)
+
+    if artist_clean and artist_clean.lower() != "unknown artist":
+        return title_clean, artist_clean
+
+    if " - " in title_clean:
+        left, right = title_clean.split(" - ", 1)
+        parsed_artist = strip_topic_suffix(left)
+        parsed_title = right.strip()
+        if parsed_artist and parsed_title:
+            return parsed_title, parsed_artist
+
+    fallback_artist = strip_topic_suffix(uploader)
+    if fallback_artist and fallback_artist.lower() != "unknown artist":
+        return title_clean, fallback_artist
+
+    return title_clean, "Unknown Artist"
 
 SPOTIFY_URL_RE = re.compile(r"https?://open\.spotify\.com/(playlist|track|album)/[A-Za-z0-9]+", re.I)
 YOUTUBE_URL_RE = re.compile(
@@ -53,6 +89,7 @@ class TrackRequest:
     title_hint: Optional[str] = None
     artist_hint: Optional[str] = None
     cover_hint: Optional[str] = None
+    exact_metadata: bool = False
 
 
 _SUFFIX_NOISE_RE = re.compile(
@@ -236,6 +273,7 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
                         title_hint=title,
                         artist_hint=artist,
                         cover_hint=cover,
+                        exact_metadata=True,
                     )
                 )
             return results
@@ -259,6 +297,7 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
                         title_hint=title,
                         artist_hint=artist,
                         cover_hint=_extract_cover_from_spotify_obj(track_obj) or album_cover,
+                        exact_metadata=True,
                     )
                 )
             return results
@@ -275,6 +314,7 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
                 title_hint=title,
                 artist_hint=artist,
                 cover_hint=_extract_cover_from_spotify_obj(info),
+                exact_metadata=True,
             )
         ]
     finally:
@@ -308,21 +348,31 @@ def _expand_youtube_sync(url: str) -> List[TrackRequest]:
                 entry_url = f"https://www.youtube.com/watch?v={entry_url}"
             if not entry_url:
                 continue
+            entry_title, entry_artist = parse_artist_and_title(
+                entry.get("title") or "",
+                entry.get("artist"),
+                entry.get("uploader") or entry.get("channel"),
+            )
             tracks.append(
                 TrackRequest(
                     query_or_url=entry_url,
-                    title_hint=entry.get("title"),
-                    artist_hint=entry.get("uploader") or entry.get("channel"),
+                    title_hint=entry_title,
+                    artist_hint=entry_artist,
                     cover_hint=entry.get("thumbnail"),
                 )
             )
         return tracks
 
+    yt_title, yt_artist = parse_artist_and_title(
+        info.get("title") or "",
+        info.get("artist"),
+        info.get("uploader") or info.get("channel"),
+    )
     return [
         TrackRequest(
             query_or_url=info.get("webpage_url") or url,
-            title_hint=info.get("title"),
-            artist_hint=info.get("artist") or info.get("uploader") or info.get("channel"),
+            title_hint=yt_title,
+            artist_hint=yt_artist,
             cover_hint=info.get("thumbnail"),
         )
     ]
@@ -371,7 +421,46 @@ def _find_ffmpeg_location() -> Optional[str]:
 
 
 def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
-    """Download audio via yt-dlp as a 192kbps MP3 strictly inside temp_dir (/tmp)."""
+    """Probe duration/metadata, then download as a 192kbps MP3 strictly inside temp_dir (/tmp)."""
+    ffmpeg_loc = _find_ffmpeg_location()
+    probe_opts: Dict[str, Any] = {
+        "format": "bestaudio/best",
+        "cachedir": False,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "default_search": "ytsearch1",
+    }
+
+    with yt_dlp.YoutubeDL(probe_opts) as ydl:
+        info = ydl.extract_info(track.query_or_url, download=False)
+
+    if not info:
+        raise RuntimeError(f"No results found for {track.query_or_url}")
+
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
+
+    duration = int(info.get("duration") or 0)
+    if duration > MAX_TRACK_DURATION_SECONDS:
+        raise OversizedTrackError(
+            f"Track duration {duration}s exceeds {MAX_TRACK_DURATION_SECONDS}s (12m) limit"
+        )
+
+    if track.exact_metadata and track.title_hint and track.artist_hint:
+        final_title = track.title_hint.strip()
+        final_artist = track.artist_hint.strip()
+    else:
+        raw_yt_title = info.get("track") or info.get("title") or track.title_hint or "Unknown Title"
+        raw_yt_artist = info.get("artist") or info.get("creator") or track.artist_hint
+        uploader = info.get("uploader") or info.get("channel")
+        final_title, final_artist = parse_artist_and_title(
+            str(raw_yt_title),
+            str(raw_yt_artist) if raw_yt_artist else None,
+            str(uploader) if uploader else None,
+        )
+
+    target_url = info.get("webpage_url") or track.query_or_url
     outtmpl = str(Path(temp_dir) / "%(id)s.%(ext)s")
     ydl_opts: Dict[str, Any] = {
         "format": "bestaudio/best",
@@ -389,21 +478,25 @@ def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
                 "preferredquality": "192",
             }
         ],
+        "postprocessor_args": {
+            "extractaudio": [
+                "-metadata",
+                f"artist={final_artist}",
+                "-metadata",
+                f"title={final_title}",
+            ]
+        },
     }
-    ffmpeg_loc = _find_ffmpeg_location()
     if ffmpeg_loc:
         ydl_opts["ffmpeg_location"] = ffmpeg_loc
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(track.query_or_url, download=True)
+        dl_info = ydl.extract_info(target_url, download=True)
 
-    if not info:
-        raise RuntimeError(f"No results found for {track.query_or_url}")
+    if dl_info and "entries" in dl_info and dl_info["entries"]:
+        dl_info = dl_info["entries"][0]
 
-    if "entries" in info and info["entries"]:
-        info = info["entries"][0]
-
-    video_id = info.get("id")
+    video_id = (dl_info or info).get("id")
     mp3_path = Path(temp_dir) / f"{video_id}.mp3"
     if not mp3_path.exists():
         # Fallback: locate any .mp3 generated in temp_dir
@@ -412,21 +505,12 @@ def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
             raise FileNotFoundError("MP3 output file was not produced by yt-dlp/ffmpeg")
         mp3_path = mp3_files[0]
 
-    raw_title = track.title_hint or info.get("track") or info.get("title") or "Unknown Title"
-    raw_artist = (
-        track.artist_hint
-        or info.get("artist")
-        or info.get("creator")
-        or info.get("uploader")
-        or "Unknown Artist"
-    )
-    duration = int(info.get("duration") or 0)
-    cover_url = track.cover_hint or info.get("thumbnail") or DEFAULT_COVER_URL
+    cover_url = track.cover_hint or (dl_info or info).get("thumbnail") or DEFAULT_COVER_URL
 
     return {
         "mp3_path": str(mp3_path),
-        "title": str(raw_title).strip(),
-        "artist": str(raw_artist).strip(),
+        "title": final_title,
+        "artist": final_artist,
         "duration": duration,
         "cover_url": cover_url,
     }
@@ -470,14 +554,19 @@ def extract_audio_from_message(msg: Message) -> Optional[Dict[str, Any]]:
         mime = (media.mime_type or "").lower()
         if not mime.startswith("audio/"):
             return None
-        file_name = Path(media.file_name or "Unknown Track").stem
-        title = file_name
-        artist = "Unknown Artist"
+        file_stem = Path(media.file_name or "Unknown Track").stem
+        title, artist = parse_artist_and_title(file_stem)
         duration = 0
     else:
         raw_name = Path(media.file_name or "").stem
-        title = media.title or raw_name or "Unknown Track"
-        artist = media.performer or "Unknown Artist"
+        raw_title = media.title or raw_name or "Unknown Track"
+        title, artist = parse_artist_and_title(raw_title, media.performer)
+        if artist == "Unknown Artist" and raw_name and raw_name != raw_title:
+            parsed_title, parsed_artist = parse_artist_and_title(raw_name, media.performer)
+            if parsed_artist != "Unknown Artist":
+                artist = parsed_artist
+                if not media.title:
+                    title = parsed_title
         duration = int(media.duration or 0)
 
     return {
@@ -487,6 +576,7 @@ def extract_audio_from_message(msg: Message) -> Optional[Dict[str, Any]]:
         "artist": artist,
         "duration": duration,
         "cover_url": DEFAULT_COVER_URL,
+        "message_id": msg.message_id,
     }
 
 
@@ -497,6 +587,30 @@ async def _safe_edit_status(status_msg: Optional[Message], text: str) -> None:
         await status_msg.edit_text(text)
     except TelegramError:
         pass
+
+
+def schedule_import_task(
+    bot: Bot,
+    tracks: List[TrackRequest],
+    status_msg: Optional[Message] = None,
+) -> asyncio.Task[Dict[str, Any]]:
+    """Create and track an import asyncio.Task so shutdown cancels it immediately."""
+    task = asyncio.create_task(run_batched_import(bot, tracks, status_msg=status_msg))
+    _active_import_tasks.add(task)
+    task.add_done_callback(_active_import_tasks.discard)
+    return task
+
+
+async def cancel_active_imports() -> None:
+    """Cancel all running import tasks immediately on server shutdown."""
+    if not _active_import_tasks:
+        return
+    tasks = list(_active_import_tasks)
+    logger.info("Cancelling %d active import task(s) on shutdown...", len(tasks))
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    _active_import_tasks.clear()
 
 
 async def run_batched_import(
@@ -510,130 +624,149 @@ async def run_batched_import(
     total_batches = len(batches)
     succeeded = 0
     skipped_duplicates = 0
+    skipped_oversized = 0
     failed: List[str] = []
 
-    async with _import_semaphore:
-        logger.info(
-            "Starting batched import: %d track(s) across %d batch(es)",
-            total_tracks,
-            total_batches,
-        )
-        await _safe_edit_status(
-            status_msg,
-            f"Found {total_tracks} track(s) across {total_batches} batch(es). Starting import...",
-        )
+    try:
+        async with _import_semaphore:
+            logger.info(
+                "Starting batched import: %d track(s) across %d batch(es)",
+                total_tracks,
+                total_batches,
+            )
+            await _safe_edit_status(
+                status_msg,
+                f"Found {total_tracks} track(s) across {total_batches} batch(es). Starting import...",
+            )
 
-        processed_count = 0
-        for batch_idx, batch in enumerate(batches, start=1):
-            batch_len = len(batch)
-            for item_idx, track in enumerate(batch, start=1):
-                processed_count += 1
-                label = track.title_hint or track.query_or_url
-                title_display = track.title_hint or track.query_or_url
-                artist_display = track.artist_hint or "Unknown Artist"
+            processed_count = 0
+            for batch_idx, batch in enumerate(batches, start=1):
+                batch_len = len(batch)
+                for item_idx, track in enumerate(batch, start=1):
+                    processed_count += 1
+                    label = track.title_hint or track.query_or_url
+                    title_display = track.title_hint or track.query_or_url
+                    artist_display = track.artist_hint or "Unknown Artist"
 
-                try:
-                    existing = await asyncio.to_thread(find_existing_song_sync, track)
-                except Exception as exc:
-                    logger.warning("Pre-download duplicate check failed for %s: %s", label, exc)
-                    existing = None
+                    try:
+                        existing = await asyncio.to_thread(find_existing_song_sync, track)
+                    except Exception as exc:
+                        logger.warning("Pre-download duplicate check failed for %s: %s", label, exc)
+                        existing = None
 
-                if existing:
-                    dup_title = existing.get("title") or title_display
-                    dup_artist = existing.get("artist") or artist_display
-                    logger.info("Skipping duplicate: %s - %s", dup_title, dup_artist)
-                    skipped_duplicates += 1
+                    if existing:
+                        dup_title = existing.get("title") or title_display
+                        dup_artist = existing.get("artist") or artist_display
+                        logger.info("Skipping duplicate: %s - %s", dup_title, dup_artist)
+                        skipped_duplicates += 1
+                        await _safe_edit_status(
+                            status_msg,
+                            f"[Batch {batch_idx}/{total_batches} • {processed_count}/{total_tracks}] "
+                            f"Skipping duplicate: {dup_title} - {dup_artist}",
+                        )
+                        continue
+
                     await _safe_edit_status(
                         status_msg,
                         f"[Batch {batch_idx}/{total_batches} • {processed_count}/{total_tracks}] "
-                        f"Skipping duplicate: {dup_title} - {dup_artist}",
+                        f"Downloading: {label}...",
                     )
-                    continue
 
-                await _safe_edit_status(
-                    status_msg,
-                    f"[Batch {batch_idx}/{total_batches} • {processed_count}/{total_tracks}] "
-                    f"Downloading: {label}...",
-                )
+                    try:
+                        with tempfile.TemporaryDirectory(dir=TEMP_BASE_DIR) as tmp_dir:
+                            downloaded = await asyncio.to_thread(_download_mp3_sync, track, tmp_dir)
+                            mp3_path = downloaded["mp3_path"]
 
-                try:
-                    with tempfile.TemporaryDirectory(dir=TEMP_BASE_DIR) as tmp_dir:
-                        downloaded = await asyncio.to_thread(_download_mp3_sync, track, tmp_dir)
-                        mp3_path = downloaded["mp3_path"]
+                            try:
+                                await _safe_edit_status(
+                                    status_msg,
+                                    f"[Batch {batch_idx}/{total_batches} • {processed_count}/{total_tracks}] "
+                                    f"Uploading: {downloaded['title']}...",
+                                )
 
-                        try:
-                            await _safe_edit_status(
-                                status_msg,
-                                f"[Batch {batch_idx}/{total_batches} • {processed_count}/{total_tracks}] "
-                                f"Uploading: {downloaded['title']}...",
-                            )
+                                sent_msg = await _send_audio_with_retry(
+                                    bot,
+                                    mp3_path=mp3_path,
+                                    title=downloaded["title"],
+                                    artist=downloaded["artist"],
+                                    duration=downloaded["duration"],
+                                )
+                            finally:
+                                if os.path.exists(mp3_path):
+                                    os.remove(mp3_path)
 
-                            sent_msg = await _send_audio_with_retry(
-                                bot,
-                                mp3_path=mp3_path,
+                            audio_meta = extract_audio_from_message(sent_msg)
+                            if not audio_meta:
+                                raise RuntimeError("Uploaded message did not return audio file_id")
+
+                            await asyncio.to_thread(
+                                upsert_song_to_supabase,
                                 title=downloaded["title"],
                                 artist=downloaded["artist"],
                                 duration=downloaded["duration"],
+                                file_id=audio_meta["file_id"],
+                                file_unique_id=audio_meta["file_unique_id"],
+                                cover_url=downloaded["cover_url"],
                             )
-                        finally:
-                            if os.path.exists(mp3_path):
-                                os.remove(mp3_path)
-
-                        audio_meta = extract_audio_from_message(sent_msg)
-                        if not audio_meta:
-                            raise RuntimeError("Uploaded message did not return audio file_id")
-
-                        await asyncio.to_thread(
-                            upsert_song_to_supabase,
-                            title=downloaded["title"],
-                            artist=downloaded["artist"],
-                            duration=downloaded["duration"],
-                            file_id=audio_meta["file_id"],
-                            file_unique_id=audio_meta["file_unique_id"],
-                            cover_url=downloaded["cover_url"],
+                            succeeded += 1
+                    except OversizedTrackError as exc:
+                        logger.info("Skipping oversized track (>12m): %s (%s)", label, exc)
+                        skipped_oversized += 1
+                        await _safe_edit_status(
+                            status_msg,
+                            f"[Batch {batch_idx}/{total_batches} • {processed_count}/{total_tracks}] "
+                            f"Skipped (>12m): {label}",
                         )
-                        succeeded += 1
-                except Exception as exc:
-                    logger.exception("Failed importing track %s", label)
-                    failed.append(f"{label}: {exc}")
+                        continue
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception("Failed importing track %s", label)
+                        failed.append(f"{label}: {exc}")
 
-                # Small random delay between tracks within the batch
-                if item_idx < batch_len:
-                    await asyncio.sleep(random.uniform(4, 8))
+                    # Small random delay between tracks within the batch
+                    if item_idx < batch_len:
+                        await asyncio.sleep(random.uniform(4, 8))
 
-            # 60-second cooldown after each batch when more batches remain
-            if batch_idx < total_batches:
-                cooldown_msg = (
-                    f"Batch {batch_idx}/{total_batches} complete — cooling down for 60 seconds"
-                )
-                logger.info(cooldown_msg)
-                await _safe_edit_status(status_msg, cooldown_msg)
-                await asyncio.sleep(BATCH_COOLDOWN_SECONDS)
+                # 60-second cooldown after each batch when more batches remain
+                if batch_idx < total_batches:
+                    cooldown_msg = (
+                        f"Batch {batch_idx}/{total_batches} complete — cooling down for 60 seconds"
+                    )
+                    logger.info(cooldown_msg)
+                    await _safe_edit_status(status_msg, cooldown_msg)
+                    await asyncio.sleep(BATCH_COOLDOWN_SECONDS)
 
-        summary = (
-            f"Import complete: {succeeded}/{total_tracks} track(s) added to Music Vault"
-            f" ({skipped_duplicates} duplicate(s) skipped)."
-        )
-        if failed:
-            preview_errors = "\n".join(failed[:5])
-            summary += f"\n\nFailed ({len(failed)}):\n{preview_errors}"
+            summary = (
+                f"Import complete: {succeeded}/{total_tracks} track(s) added to Music Vault"
+                f" ({skipped_duplicates} duplicate(s) skipped, {skipped_oversized} oversized skipped)."
+            )
+            if failed:
+                preview_errors = "\n".join(failed[:5])
+                summary += f"\n\nFailed ({len(failed)}):\n{preview_errors}"
 
-        await _safe_edit_status(status_msg, summary)
-        logger.info(
-            "Batched import finished: %d/%d succeeded, %d duplicate(s) skipped",
-            succeeded,
-            total_tracks,
-            skipped_duplicates,
-        )
+            await _safe_edit_status(status_msg, summary)
+            logger.info(
+                "Batched import finished: %d/%d succeeded, %d duplicate(s) skipped, %d oversized skipped",
+                succeeded,
+                total_tracks,
+                skipped_duplicates,
+                skipped_oversized,
+            )
 
-    return {
-        "total_tracks": total_tracks,
-        "total_batches": total_batches,
-        "succeeded": succeeded,
-        "skipped_duplicates": skipped_duplicates,
-        "failed": failed,
-        "summary": summary,
-    }
+        return {
+            "total_tracks": total_tracks,
+            "total_batches": total_batches,
+            "succeeded": succeeded,
+            "skipped_duplicates": skipped_duplicates,
+            "skipped_oversized": skipped_oversized,
+            "failed": failed,
+            "summary": summary,
+        }
+    except asyncio.CancelledError:
+        logger.info("Active import task cancelled cleanly on shutdown.")
+        await _safe_edit_status(status_msg, "Import cancelled due to server shutdown.")
+        raise
 
 
 async def handle_start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -676,7 +809,8 @@ async def handle_private_import_request(
 
     total_batches = math.ceil(len(tracks) / BATCH_SIZE)
     logger.info("Queued Telegram import: %d tracks, %d batches", len(tracks), total_batches)
-    await run_batched_import(context.bot, tracks, status_msg=status_msg)
+    task = schedule_import_task(context.bot, tracks, status_msg=status_msg)
+    await task
 
 
 def register_importer_handlers(application: Application) -> None:
