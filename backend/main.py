@@ -123,6 +123,11 @@ app.add_middleware(
 )
 
 
+@app.get("/")
+async def root() -> Dict[str, str]:
+    return {"status": "ok", "service": "Music Vault API", "ui": "/ui"}
+
+
 @app.get("/health")
 async def health() -> Dict[str, str]:
     return {"status": "ok"}

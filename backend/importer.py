@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import static_ffmpeg
 import yt_dlp
 from spotify_scraper import SpotifyClient
 from telegram import Audio, Document, Message, Update
@@ -16,7 +17,12 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from auth import TELEGRAM_CHANNEL_ID, supabase
 
+# Register static-ffmpeg binaries on PATH for non-root containers (e.g., Hugging Face Spaces)
+static_ffmpeg.add_paths()
+
 logger = logging.getLogger("music_vault.importer")
+
+TEMP_BASE_DIR = "/tmp" if Path("/tmp").exists() else tempfile.gettempdir()
 
 MAX_TRACKS_PER_REQUEST = 25
 UPLOAD_DELAY_SECONDS = 3.5
@@ -182,6 +188,7 @@ def _expand_youtube_sync(url: str) -> List[TrackRequest]:
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
+        "cachedir": False,
         "extract_flat": "in_playlist",
         "playlistend": MAX_TRACKS_PER_REQUEST,
     }
@@ -266,11 +273,13 @@ def _find_ffmpeg_location() -> Optional[str]:
 
 
 def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
-    """Download audio via yt-dlp as a 192kbps MP3 inside temp_dir."""
+    """Download audio via yt-dlp as a 192kbps MP3 strictly inside temp_dir (/tmp)."""
     outtmpl = str(Path(temp_dir) / "%(id)s.%(ext)s")
     ydl_opts: Dict[str, Any] = {
         "format": "bestaudio/best",
         "outtmpl": outtmpl,
+        "paths": {"home": temp_dir, "temp": temp_dir},
+        "cachedir": False,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -436,7 +445,7 @@ async def handle_private_import_request(
                 pass
 
             try:
-                with tempfile.TemporaryDirectory() as tmp_dir:
+                with tempfile.TemporaryDirectory(dir=TEMP_BASE_DIR) as tmp_dir:
                     downloaded = await asyncio.to_thread(_download_mp3_sync, track, tmp_dir)
                     mp3_path = downloaded["mp3_path"]
 
