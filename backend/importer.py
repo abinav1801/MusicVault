@@ -45,7 +45,6 @@ ALLOWED_EXTRACTORS = [
     "audiomack",
     "archive.org",
     "Mixcloud",
-    "generic",
 ]
 AUDIUS_SEARCH_URL = "https://api.audius.co/v1/tracks/search"
 AUDIUS_STREAM_URL = "https://api.audius.co/v1/tracks/{track_id}/stream"
@@ -1045,9 +1044,10 @@ def _build_browser_headers(url: str) -> Dict[str, str]:
     parsed = urllib.parse.urlparse(url)
     origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
     headers = {
-        "User-Agent": BROWSER_USER_AGENT,
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
     }
     if origin:
         headers["Referer"] = origin
@@ -1163,48 +1163,29 @@ def _safe_extract_zip_audio(zip_path: Path, extract_dir: Path) -> List[Path]:
 
 
 def _download_direct_url_sync(url: str, temp_dir: str) -> Tuple[Path, str]:
-    """Stream-download a direct HTTP/HTTPS URL into temp_dir, with curl_cffi fallback on 403/503."""
+    """Download a direct HTTP/HTTPS URL into temp_dir using curl_cffi Chrome TLS impersonation."""
     headers = _build_browser_headers(url)
-    fallback_needed = False
+    proxy_url = (os.getenv("PROXY_URL") or "").strip()
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
 
-    with httpx.Client(timeout=120.0, follow_redirects=True, headers=headers) as client:
-        with client.stream("GET", url) as resp:
-            if resp.status_code in (403, 503):
-                logger.info("httpx got HTTP %d for %s; retrying with curl_cffi", resp.status_code, url)
-                fallback_needed = True
-            else:
-                resp.raise_for_status()
-                content_type = resp.headers.get("content-type") or ""
-                filename = _extract_filename_from_headers(resp.headers, str(resp.url), url)
-                safe_name = Path(filename).name or "download.bin"
-                dest_path = Path(temp_dir) / safe_name
-                with open(dest_path, "wb") as f:
-                    for chunk in resp.iter_bytes(chunk_size=64 * 1024):
-                        if chunk:
-                            f.write(chunk)
-                return dest_path, content_type
-
-    if fallback_needed:
-        cffi_headers = {k: v for k, v in headers.items() if k != "User-Agent"}
-        cffi_resp = curl_requests.get(
-            url,
-            impersonate="chrome",
-            headers=cffi_headers,
-            allow_redirects=True,
-            timeout=60,
-        )
-        cffi_resp.raise_for_status()
-        content_type = (cffi_resp.headers.get("content-type") if cffi_resp.headers else None) or ""
-        filename = _extract_filename_from_headers(
-            cffi_resp.headers, str(getattr(cffi_resp, "url", "") or url), url
-        )
-        safe_name = Path(filename).name or "download.bin"
-        dest_path = Path(temp_dir) / safe_name
-        with open(dest_path, "wb") as f:
-            f.write(cffi_resp.content)
-        return dest_path, content_type
-
-    raise RuntimeError(f"Failed to download {url}")
+    resp = curl_requests.get(
+        url,
+        impersonate="chrome",
+        headers=headers,
+        proxies=proxies,
+        allow_redirects=True,
+        timeout=60,
+    )
+    resp.raise_for_status()
+    content_type = (resp.headers.get("content-type") if resp.headers else None) or ""
+    filename = _extract_filename_from_headers(
+        resp.headers, str(getattr(resp, "url", "") or url), url
+    )
+    safe_name = Path(filename).name or "download.bin"
+    dest_path = Path(temp_dir) / safe_name
+    with open(dest_path, "wb") as f:
+        f.write(resp.content)
+    return dest_path, content_type
 
 
 def _prepare_upload_audio_sync(
