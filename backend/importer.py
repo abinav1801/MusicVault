@@ -128,7 +128,32 @@ _SUFFIX_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 _TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*topic$", re.IGNORECASE)
+_FROM_SUFFIX_RE = re.compile(
+    r"\s*(?:\(\s*from\s+[^)]*\)|\[\s*from\s+[^\]]*\]|-\s*from\s+[\"']?.*$)",
+    re.IGNORECASE,
+)
 _YT_ID_RE = re.compile(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})")
+
+
+def _is_unknown_artist(artist: Optional[str]) -> bool:
+    cleaned = (artist or "").strip().lower()
+    return not cleaned or cleaned == "unknown artist"
+
+
+def _clean_search_text(text: str) -> str:
+    cleaned = _FROM_SUFFIX_RE.sub("", text or "")
+    cleaned = _SUFFIX_NOISE_RE.sub("", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def build_search_query(title: str, artist: Optional[str] = None) -> str:
+    """Build a clean search query without '(From ...)' suffixes or 'Unknown Artist'."""
+    clean_title = _clean_search_text(title) or (title or "").strip()
+    if not _is_unknown_artist(artist):
+        clean_artist = _clean_search_text(artist or "")
+        if clean_artist:
+            return f"{clean_title} {clean_artist}".strip()
+    return clean_title
 
 
 def _clean_text_part(value: str) -> str:
@@ -249,7 +274,7 @@ def _get_field(obj: Any, name: str, default: Any = None) -> Any:
 def _extract_cover_from_spotify_obj(obj: Any) -> Optional[str]:
     album = _get_field(obj, "album")
     images = _get_field(obj, "images") or _get_field(album, "images") or []
-    if isinstance(images, list) and images:
+    if isinstance(images, (list, tuple)) and images:
         first = images[0]
         url = _get_field(first, "url")
         if isinstance(url, str) and url:
@@ -261,7 +286,7 @@ def _extract_cover_from_spotify_obj(obj: Any) -> Optional[str]:
 
 def _extract_artists_from_spotify_obj(obj: Any) -> str:
     artists = _get_field(obj, "artists")
-    if isinstance(artists, list) and artists:
+    if isinstance(artists, (list, tuple)) and artists:
         names = [
             (_get_field(a, "name") or (a if isinstance(a, str) else "")).strip()
             for a in artists
@@ -272,6 +297,16 @@ def _extract_artists_from_spotify_obj(obj: Any) -> str:
     single_artist = _get_field(obj, "artist")
     if isinstance(single_artist, str) and single_artist.strip():
         return single_artist.strip()
+    album = _get_field(obj, "album")
+    album_artists = _get_field(album, "artists")
+    if isinstance(album_artists, (list, tuple)) and album_artists:
+        names = [
+            (_get_field(a, "name") or (a if isinstance(a, str) else "")).strip()
+            for a in album_artists
+        ]
+        joined = ", ".join(n for n in names if n)
+        if joined:
+            return joined
     return "Unknown Artist"
 
 
@@ -294,11 +329,11 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
                 cover = _extract_cover_from_spotify_obj(track_obj) or playlist_cover
                 results.append(
                     TrackRequest(
-                        query_or_url=f"scsearch1:{title} {artist}",
+                        query_or_url=f"scsearch5:{build_search_query(title, artist)}",
                         title_hint=title,
                         artist_hint=artist,
                         cover_hint=cover,
-                        exact_metadata=True,
+                        exact_metadata=not _is_unknown_artist(artist),
                     )
                 )
             return results
@@ -318,11 +353,11 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
                     artist = album_artist
                 results.append(
                     TrackRequest(
-                        query_or_url=f"scsearch1:{title} {artist}",
+                        query_or_url=f"scsearch5:{build_search_query(title, artist)}",
                         title_hint=title,
                         artist_hint=artist,
                         cover_hint=_extract_cover_from_spotify_obj(track_obj) or album_cover,
-                        exact_metadata=True,
+                        exact_metadata=not _is_unknown_artist(artist),
                     )
                 )
             return results
@@ -335,11 +370,11 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
         artist = _extract_artists_from_spotify_obj(info)
         return [
             TrackRequest(
-                query_or_url=f"scsearch1:{title} {artist}",
+                query_or_url=f"scsearch5:{build_search_query(title, artist)}",
                 title_hint=title,
                 artist_hint=artist,
                 cover_hint=_extract_cover_from_spotify_obj(info),
-                exact_metadata=True,
+                exact_metadata=not _is_unknown_artist(artist),
             )
         ]
     finally:
@@ -446,17 +481,20 @@ def parse_import_request_sync(text: str) -> List[TrackRequest]:
             requests.extend(_expand_audio_url_sync(line))
         else:
             parsed_title, parsed_artist = parse_artist_and_title(line)
-            if parsed_artist != "Unknown Artist":
+            if not _is_unknown_artist(parsed_artist):
                 requests.append(
                     TrackRequest(
-                        query_or_url=f"scsearch1:{parsed_title} {parsed_artist}",
+                        query_or_url=f"scsearch5:{build_search_query(parsed_title, parsed_artist)}",
                         title_hint=parsed_title,
                         artist_hint=parsed_artist,
                     )
                 )
             else:
                 requests.append(
-                    TrackRequest(query_or_url=f"scsearch1:{line}", title_hint=line)
+                    TrackRequest(
+                        query_or_url=f"scsearch5:{build_search_query(line)}",
+                        title_hint=line,
+                    )
                 )
 
     return requests
@@ -484,7 +522,7 @@ def _download_from_audius_sync(
     ffmpeg_loc: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fallback: search Audius public API and download its /stream MP3."""
-    search_query = f"{title} {artist}".strip()
+    search_query = build_search_query(title, artist)
     if not search_query:
         raise RuntimeError("Empty Audius search query")
 
@@ -568,132 +606,161 @@ def _download_from_audius_sync(
     }
 
 
+def _is_drm_entry(entry: Dict[str, Any]) -> bool:
+    if entry.get("drm"):
+        return True
+    formats = entry.get("formats") or []
+    if formats and all(isinstance(f, dict) and f.get("has_drm") for f in formats):
+        return True
+    return False
+
+
+def _resolve_track_metadata(track: TrackRequest, info: Dict[str, Any]) -> Tuple[str, str]:
+    if track.exact_metadata and track.title_hint and not _is_unknown_artist(track.artist_hint):
+        return track.title_hint.strip(), (track.artist_hint or "").strip()
+    raw_src_title = info.get("track") or info.get("title") or track.title_hint or "Unknown Title"
+    raw_src_artist = info.get("artist") or info.get("creator") or track.artist_hint
+    uploader = info.get("uploader") or info.get("channel")
+    return parse_artist_and_title(
+        str(raw_src_title),
+        str(raw_src_artist) if raw_src_artist else None,
+        str(uploader) if uploader else None,
+    )
+
+
 def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
     """Probe duration/metadata, then download via non-YouTube sources (SoundCloud -> Audius fallback)."""
     if YOUTUBE_URL_RE.search(track.query_or_url):
         raise YouTubeDisabledError("YouTube extraction is disabled on the cloud server.")
 
     ffmpeg_loc = _find_ffmpeg_location()
+    is_search_query = track.query_or_url.startswith(("scsearch1:", "scsearch5:"))
+    if is_search_query:
+        if track.title_hint:
+            clean_query = build_search_query(track.title_hint, track.artist_hint)
+        else:
+            raw_q = re.sub(r"^scsearch\d+:", "", track.query_or_url).strip()
+            raw_q = re.sub(r"\bunknown\s+artist\b", "", raw_q, flags=re.IGNORECASE).strip()
+            clean_query = build_search_query(raw_q)
+        search_target = f"scsearch5:{clean_query}"
+    else:
+        search_target = track.query_or_url
+
     probe_opts: Dict[str, Any] = {
         "format": "bestaudio/best",
         "cachedir": False,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "default_search": "scsearch1",
+        "ignoreerrors": True,
+        "default_search": "scsearch5",
         "allowed_extractors": ALLOWED_EXTRACTORS,
     }
 
-    info: Optional[Dict[str, Any]] = None
+    candidates: List[Dict[str, Any]] = []
     try:
         with yt_dlp.YoutubeDL(probe_opts) as ydl:
-            info = ydl.extract_info(track.query_or_url, download=False)
+            info = ydl.extract_info(search_target, download=False)
         if info and "entries" in info:
-            entries = [e for e in (info.get("entries") or []) if e]
-            info = entries[0] if entries else None
+            candidates = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+        elif isinstance(info, dict):
+            candidates = [info]
     except Exception as exc:
-        logger.info("yt-dlp probe returned no match for '%s' (%s); trying Audius fallback", track.query_or_url, exc)
-        info = None
+        logger.info("yt-dlp probe returned no match for '%s' (%s); trying Audius fallback", search_target, exc)
+        candidates = []
 
-    if not info:
-        if track.query_or_url.startswith("scsearch1:") or track.title_hint:
-            fallback_title = track.title_hint or track.query_or_url.replace("scsearch1:", "", 1).strip()
-            fallback_artist = track.artist_hint or ""
-            return _download_from_audius_sync(
-                fallback_title,
-                fallback_artist,
-                temp_dir,
-                cover_hint=track.cover_hint,
-                ffmpeg_loc=ffmpeg_loc,
-            )
-        raise RuntimeError(f"No results found for {track.query_or_url}")
+    saw_oversized = False
+    valid_candidates: List[Dict[str, Any]] = []
+    for entry in candidates:
+        if _is_drm_entry(entry):
+            logger.info("Skipping DRM-protected SoundCloud result: %s", entry.get("title") or entry.get("id"))
+            continue
+        duration = int(entry.get("duration") or 0)
+        if duration > MAX_TRACK_DURATION_SECONDS:
+            saw_oversized = True
+            continue
+        valid_candidates.append(entry)
 
-    duration = int(info.get("duration") or 0)
-    if duration > MAX_TRACK_DURATION_SECONDS:
+    if candidates and not valid_candidates and saw_oversized:
         raise OversizedTrackError(
-            f"Track duration {duration}s exceeds {MAX_TRACK_DURATION_SECONDS}s (12m) limit"
+            f"All matched tracks exceed {MAX_TRACK_DURATION_SECONDS}s (12m) limit"
         )
 
-    if track.exact_metadata and track.title_hint and track.artist_hint:
-        final_title = track.title_hint.strip()
-        final_artist = track.artist_hint.strip()
-    else:
-        raw_src_title = info.get("track") or info.get("title") or track.title_hint or "Unknown Title"
-        raw_src_artist = info.get("artist") or info.get("creator") or track.artist_hint
-        uploader = info.get("uploader") or info.get("channel")
-        final_title, final_artist = parse_artist_and_title(
-            str(raw_src_title),
-            str(raw_src_artist) if raw_src_artist else None,
-            str(uploader) if uploader else None,
+    for entry in valid_candidates:
+        duration = int(entry.get("duration") or 0)
+        final_title, final_artist = _resolve_track_metadata(track, entry)
+        target_url = entry.get("webpage_url") or entry.get("url") or search_target
+        outtmpl = str(Path(temp_dir) / "%(id)s.%(ext)s")
+        ydl_opts: Dict[str, Any] = {
+            "format": "bestaudio/best",
+            "outtmpl": outtmpl,
+            "paths": {"home": temp_dir, "temp": temp_dir},
+            "cachedir": False,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "default_search": "scsearch5",
+            "allowed_extractors": ALLOWED_EXTRACTORS,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+            "postprocessor_args": {
+                "extractaudio": [
+                    "-metadata",
+                    f"artist={final_artist}",
+                    "-metadata",
+                    f"title={final_title}",
+                ]
+            },
+        }
+        if ffmpeg_loc:
+            ydl_opts["ffmpeg_location"] = ffmpeg_loc
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                dl_info = ydl.extract_info(target_url, download=True)
+        except Exception as exc:
+            logger.info("SoundCloud candidate '%s' failed (%s); trying next result", target_url, exc)
+            continue
+
+        if dl_info and "entries" in dl_info and dl_info["entries"]:
+            dl_info = dl_info["entries"][0]
+
+        video_id = (dl_info or entry).get("id")
+        mp3_path = Path(temp_dir) / f"{video_id}.mp3"
+        if not mp3_path.exists():
+            mp3_files = list(Path(temp_dir).glob("*.mp3"))
+            if not mp3_files:
+                logger.info("SoundCloud candidate '%s' produced no MP3; trying next result", target_url)
+                continue
+            mp3_path = mp3_files[0]
+
+        cover_url = track.cover_hint or (dl_info or entry).get("thumbnail") or DEFAULT_COVER_URL
+        return {
+            "mp3_path": str(mp3_path),
+            "title": final_title,
+            "artist": final_artist,
+            "duration": duration,
+            "cover_url": cover_url,
+        }
+
+    if is_search_query or track.title_hint:
+        fallback_title = track.title_hint or re.sub(r"^scsearch\d+:", "", search_target).strip()
+        fallback_artist = "" if _is_unknown_artist(track.artist_hint) else (track.artist_hint or "")
+        logger.info("All SoundCloud candidates failed or missing for '%s'; falling back to Audius", search_target)
+        return _download_from_audius_sync(
+            fallback_title,
+            fallback_artist,
+            temp_dir,
+            cover_hint=track.cover_hint,
+            ffmpeg_loc=ffmpeg_loc,
         )
 
-    target_url = info.get("webpage_url") or info.get("url") or track.query_or_url
-    outtmpl = str(Path(temp_dir) / "%(id)s.%(ext)s")
-    ydl_opts: Dict[str, Any] = {
-        "format": "bestaudio/best",
-        "outtmpl": outtmpl,
-        "paths": {"home": temp_dir, "temp": temp_dir},
-        "cachedir": False,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "default_search": "scsearch1",
-        "allowed_extractors": ALLOWED_EXTRACTORS,
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
-        "postprocessor_args": {
-            "extractaudio": [
-                "-metadata",
-                f"artist={final_artist}",
-                "-metadata",
-                f"title={final_title}",
-            ]
-        },
-    }
-    if ffmpeg_loc:
-        ydl_opts["ffmpeg_location"] = ffmpeg_loc
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            dl_info = ydl.extract_info(target_url, download=True)
-    except Exception as exc:
-        if track.query_or_url.startswith("scsearch1:") or track.title_hint:
-            logger.info("SoundCloud download failed (%s); falling back to Audius", exc)
-            return _download_from_audius_sync(
-                final_title,
-                final_artist,
-                temp_dir,
-                cover_hint=track.cover_hint,
-                ffmpeg_loc=ffmpeg_loc,
-            )
-        raise
-
-    if dl_info and "entries" in dl_info and dl_info["entries"]:
-        dl_info = dl_info["entries"][0]
-
-    video_id = (dl_info or info).get("id")
-    mp3_path = Path(temp_dir) / f"{video_id}.mp3"
-    if not mp3_path.exists():
-        # Fallback: locate any .mp3 generated in temp_dir
-        mp3_files = list(Path(temp_dir).glob("*.mp3"))
-        if not mp3_files:
-            raise FileNotFoundError("MP3 output file was not produced by yt-dlp/ffmpeg")
-        mp3_path = mp3_files[0]
-
-    cover_url = track.cover_hint or (dl_info or info).get("thumbnail") or DEFAULT_COVER_URL
-
-    return {
-        "mp3_path": str(mp3_path),
-        "title": final_title,
-        "artist": final_artist,
-        "duration": duration,
-        "cover_url": cover_url,
-    }
+    raise RuntimeError(f"No playable results found for {track.query_or_url}")
 
 
 async def _send_audio_with_retry(
