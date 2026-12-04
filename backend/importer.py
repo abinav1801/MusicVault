@@ -1,16 +1,17 @@
 import asyncio
-import base64
 import logging
 import math
 import os
 import random
 import re
 import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import httpx
 import yt_dlp
 from spotify_scraper import SpotifyClient
 from telegram import Audio, Bot, Document, Message, Update
@@ -31,36 +32,19 @@ except Exception as exc:
     logger.warning("static_ffmpeg setup skipped (%s); using system ffmpeg if available", exc)
 
 TEMP_BASE_DIR = "/tmp" if Path("/tmp").exists() else tempfile.gettempdir()
-YOUTUBE_COOKIES_PATH = Path(TEMP_BASE_DIR) / "yt_cookies.txt"
 
-
-def _resolve_youtube_cookiefile() -> Optional[str]:
-    """Decode YOUTUBE_COOKIES_B64 (or YOUTUBE_COOKIES) into /tmp/yt_cookies.txt if set."""
-    raw_b64 = (os.environ.get("YOUTUBE_COOKIES_B64") or "").strip()
-    raw_plain = (os.environ.get("YOUTUBE_COOKIES") or "").strip()
-
-    if not raw_b64 and not raw_plain:
-        return None
-
-    try:
-        if raw_b64:
-            decoded_bytes = base64.b64decode(raw_b64)
-            cookie_text = decoded_bytes.decode("utf-8", errors="replace")
-        else:
-            cookie_text = raw_plain
-
-        if not cookie_text.strip():
-            return None
-
-        YOUTUBE_COOKIES_PATH.write_text(cookie_text, encoding="utf-8")
-        return str(YOUTUBE_COOKIES_PATH)
-    except Exception as exc:
-        logger.warning("Failed to decode YouTube cookies env var: %s", exc)
-        return None
-
-
-# Initialize cookies file on startup if configured
-_resolve_youtube_cookiefile()
+ALLOWED_EXTRACTORS = [
+    "soundcloud",
+    "soundcloud:search",
+    "Bandcamp",
+    "Audius",
+    "audiomack",
+    "archive.org",
+    "Mixcloud",
+    "generic",
+]
+AUDIUS_SEARCH_URL = "https://api.audius.co/v1/tracks/search"
+AUDIUS_STREAM_URL = "https://api.audius.co/v1/tracks/{track_id}/stream"
 
 BATCH_SIZE = 25
 BATCH_COOLDOWN_SECONDS = 60
@@ -75,7 +59,11 @@ _active_import_tasks: Set[asyncio.Task[Any]] = set()
 
 
 class OversizedTrackError(Exception):
-    """Raised when a YouTube match exceeds MAX_TRACK_DURATION_SECONDS."""
+    """Raised when a matched track exceeds MAX_TRACK_DURATION_SECONDS."""
+
+
+class YouTubeDisabledError(ValueError):
+    """Raised when a user supplies a YouTube link while YouTube extraction is disabled."""
 
 
 def strip_topic_suffix(name: Optional[str]) -> str:
@@ -110,6 +98,12 @@ def parse_artist_and_title(
 SPOTIFY_URL_RE = re.compile(r"https?://open\.spotify\.com/(playlist|track|album)/[A-Za-z0-9]+", re.I)
 YOUTUBE_URL_RE = re.compile(
     r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/\S+",
+    re.I,
+)
+SUPPORTED_AUDIO_URL_RE = re.compile(
+    r"https?://(?:[^\s/]+\.)?(?:"
+    r"soundcloud\.com|bandcamp\.com|audius\.co|audiomack\.com|archive\.org|mixcloud\.com"
+    r")/\S+|https?://\S+\.(?:mp3|m4a)(?:\?\S*)?",
     re.I,
 )
 
@@ -300,7 +294,7 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
                 cover = _extract_cover_from_spotify_obj(track_obj) or playlist_cover
                 results.append(
                     TrackRequest(
-                        query_or_url=f"ytsearch1:{artist} - {title}",
+                        query_or_url=f"scsearch1:{title} {artist}",
                         title_hint=title,
                         artist_hint=artist,
                         cover_hint=cover,
@@ -324,7 +318,7 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
                     artist = album_artist
                 results.append(
                     TrackRequest(
-                        query_or_url=f"ytsearch1:{artist} - {title}",
+                        query_or_url=f"scsearch1:{title} {artist}",
                         title_hint=title,
                         artist_hint=artist,
                         cover_hint=_extract_cover_from_spotify_obj(track_obj) or album_cover,
@@ -341,7 +335,7 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
         artist = _extract_artists_from_spotify_obj(info)
         return [
             TrackRequest(
-                query_or_url=f"ytsearch1:{artist} - {title}",
+                query_or_url=f"scsearch1:{title} {artist}",
                 title_hint=title,
                 artist_hint=artist,
                 cover_hint=_extract_cover_from_spotify_obj(info),
@@ -355,17 +349,22 @@ def _scrape_spotify_sync(url: str) -> List[TrackRequest]:
             pass
 
 
-def _expand_youtube_sync(url: str) -> List[TrackRequest]:
-    """Expand a full YouTube video or playlist URL without truncating tracks."""
+def _expand_audio_url_sync(url: str) -> List[TrackRequest]:
+    """Expand a supported non-YouTube audio URL or playlist (SoundCloud, Bandcamp, Audius, etc.)."""
+    if YOUTUBE_URL_RE.search(url):
+        raise YouTubeDisabledError(
+            "YouTube extraction is disabled on the cloud server. "
+            "Please send a Spotify link, SoundCloud/Bandcamp/Audius/archive.org link, "
+            "direct .mp3/.m4a URL, or song name(s)."
+        )
+
     ydl_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "cachedir": False,
         "extract_flat": "in_playlist",
+        "allowed_extractors": ALLOWED_EXTRACTORS,
     }
-    cookie_file = _resolve_youtube_cookiefile()
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -379,8 +378,6 @@ def _expand_youtube_sync(url: str) -> List[TrackRequest]:
             if not entry:
                 continue
             entry_url = entry.get("webpage_url") or entry.get("url")
-            if entry_url and not str(entry_url).startswith("http"):
-                entry_url = f"https://www.youtube.com/watch?v={entry_url}"
             if not entry_url:
                 continue
             entry_title, entry_artist = parse_artist_and_title(
@@ -398,7 +395,7 @@ def _expand_youtube_sync(url: str) -> List[TrackRequest]:
             )
         return tracks
 
-    yt_title, yt_artist = parse_artist_and_title(
+    parsed_title, parsed_artist = parse_artist_and_title(
         info.get("title") or "",
         info.get("artist"),
         info.get("uploader") or info.get("channel"),
@@ -406,38 +403,61 @@ def _expand_youtube_sync(url: str) -> List[TrackRequest]:
     return [
         TrackRequest(
             query_or_url=info.get("webpage_url") or url,
-            title_hint=yt_title,
-            artist_hint=yt_artist,
+            title_hint=parsed_title,
+            artist_hint=parsed_artist,
             cover_hint=info.get("thumbnail"),
         )
     ]
 
 
 def parse_import_request_sync(text: str) -> List[TrackRequest]:
-    """Parse Spotify URL, YouTube URL, or plain-text song names (one per line)."""
+    """Parse Spotify URL, supported non-YouTube audio URL, or plain-text song names."""
     cleaned = (text or "").strip()
     if not cleaned:
         return []
+
+    if YOUTUBE_URL_RE.search(cleaned):
+        raise YouTubeDisabledError(
+            "YouTube extraction is disabled on the cloud server. "
+            "Please send a Spotify link, SoundCloud/Bandcamp/Audius/archive.org link, "
+            "direct .mp3/.m4a URL, or song name(s)."
+        )
 
     spotify_match = SPOTIFY_URL_RE.search(cleaned)
     if spotify_match and "\n" not in cleaned:
         return _scrape_spotify_sync(spotify_match.group(0))
 
-    youtube_match = YOUTUBE_URL_RE.search(cleaned)
-    if youtube_match and "\n" not in cleaned:
-        return _expand_youtube_sync(youtube_match.group(0))
+    audio_url_match = SUPPORTED_AUDIO_URL_RE.search(cleaned)
+    if audio_url_match and "\n" not in cleaned:
+        return _expand_audio_url_sync(audio_url_match.group(0))
 
     requests: List[TrackRequest] = []
     for raw_line in cleaned.splitlines():
         line = raw_line.strip()
         if not line:
             continue
+        if YOUTUBE_URL_RE.search(line):
+            raise YouTubeDisabledError(
+                "YouTube extraction is disabled on the cloud server."
+            )
         if SPOTIFY_URL_RE.match(line):
             requests.extend(_scrape_spotify_sync(line))
-        elif YOUTUBE_URL_RE.match(line):
-            requests.extend(_expand_youtube_sync(line))
+        elif SUPPORTED_AUDIO_URL_RE.match(line):
+            requests.extend(_expand_audio_url_sync(line))
         else:
-            requests.append(TrackRequest(query_or_url=f"ytsearch1:{line}", title_hint=line))
+            parsed_title, parsed_artist = parse_artist_and_title(line)
+            if parsed_artist != "Unknown Artist":
+                requests.append(
+                    TrackRequest(
+                        query_or_url=f"scsearch1:{parsed_title} {parsed_artist}",
+                        title_hint=parsed_title,
+                        artist_hint=parsed_artist,
+                    )
+                )
+            else:
+                requests.append(
+                    TrackRequest(query_or_url=f"scsearch1:{line}", title_hint=line)
+                )
 
     return requests
 
@@ -455,29 +475,138 @@ def _find_ffmpeg_location() -> Optional[str]:
     return None
 
 
+def _download_from_audius_sync(
+    title: str,
+    artist: str,
+    temp_dir: str,
+    *,
+    cover_hint: Optional[str] = None,
+    ffmpeg_loc: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fallback: search Audius public API and download its /stream MP3."""
+    search_query = f"{title} {artist}".strip()
+    if not search_query:
+        raise RuntimeError("Empty Audius search query")
+
+    with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+        resp = client.get(
+            AUDIUS_SEARCH_URL,
+            params={"query": search_query, "app_name": "MusicVault"},
+        )
+        resp.raise_for_status()
+        items = (resp.json() or {}).get("data") or []
+        if not items:
+            raise RuntimeError(f"No Audius match found for '{search_query}'")
+
+        chosen = items[0]
+        track_id = chosen.get("id")
+        if not track_id:
+            raise RuntimeError("Audius result missing track id")
+
+        duration = int(chosen.get("duration") or 0)
+        if duration > MAX_TRACK_DURATION_SECONDS:
+            raise OversizedTrackError(
+                f"Audius track duration {duration}s exceeds {MAX_TRACK_DURATION_SECONDS}s (12m) limit"
+            )
+
+        final_title = title or str(chosen.get("title") or "Unknown Title").strip()
+        audius_user = chosen.get("user") or {}
+        final_artist = (
+            artist
+            if artist and artist != "Unknown Artist"
+            else str(audius_user.get("name") or "Unknown Artist").strip()
+        )
+        artwork = chosen.get("artwork") or {}
+        cover_url = (
+            cover_hint
+            or artwork.get("480x480")
+            or artwork.get("150x150")
+            or DEFAULT_COVER_URL
+        )
+
+        stream_url = AUDIUS_STREAM_URL.format(track_id=track_id)
+        raw_path = Path(temp_dir) / f"audius_{track_id}.raw"
+        mp3_path = Path(temp_dir) / f"audius_{track_id}.mp3"
+
+        with client.stream("GET", stream_url, params={"app_name": "MusicVault"}) as stream_resp:
+            stream_resp.raise_for_status()
+            with open(raw_path, "wb") as f:
+                for chunk in stream_resp.iter_bytes(chunk_size=64 * 1024):
+                    if chunk:
+                        f.write(chunk)
+
+    ffmpeg_exe = str(Path(ffmpeg_loc) / "ffmpeg") if ffmpeg_loc else (shutil.which("ffmpeg") or "ffmpeg")
+    subprocess.run(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            str(raw_path),
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-metadata",
+            f"artist={final_artist}",
+            "-metadata",
+            f"title={final_title}",
+            str(mp3_path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if raw_path.exists():
+        raw_path.unlink(missing_ok=True)
+
+    return {
+        "mp3_path": str(mp3_path),
+        "title": final_title,
+        "artist": final_artist,
+        "duration": duration,
+        "cover_url": cover_url,
+    }
+
+
 def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
-    """Probe duration/metadata, then download as a 192kbps MP3 strictly inside temp_dir (/tmp)."""
+    """Probe duration/metadata, then download via non-YouTube sources (SoundCloud -> Audius fallback)."""
+    if YOUTUBE_URL_RE.search(track.query_or_url):
+        raise YouTubeDisabledError("YouTube extraction is disabled on the cloud server.")
+
     ffmpeg_loc = _find_ffmpeg_location()
-    cookie_file = _resolve_youtube_cookiefile()
     probe_opts: Dict[str, Any] = {
         "format": "bestaudio/best",
         "cachedir": False,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "default_search": "ytsearch1",
+        "default_search": "scsearch1",
+        "allowed_extractors": ALLOWED_EXTRACTORS,
     }
-    if cookie_file:
-        probe_opts["cookiefile"] = cookie_file
 
-    with yt_dlp.YoutubeDL(probe_opts) as ydl:
-        info = ydl.extract_info(track.query_or_url, download=False)
+    info: Optional[Dict[str, Any]] = None
+    try:
+        with yt_dlp.YoutubeDL(probe_opts) as ydl:
+            info = ydl.extract_info(track.query_or_url, download=False)
+        if info and "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            info = entries[0] if entries else None
+    except Exception as exc:
+        logger.info("yt-dlp probe returned no match for '%s' (%s); trying Audius fallback", track.query_or_url, exc)
+        info = None
 
     if not info:
+        if track.query_or_url.startswith("scsearch1:") or track.title_hint:
+            fallback_title = track.title_hint or track.query_or_url.replace("scsearch1:", "", 1).strip()
+            fallback_artist = track.artist_hint or ""
+            return _download_from_audius_sync(
+                fallback_title,
+                fallback_artist,
+                temp_dir,
+                cover_hint=track.cover_hint,
+                ffmpeg_loc=ffmpeg_loc,
+            )
         raise RuntimeError(f"No results found for {track.query_or_url}")
-
-    if "entries" in info and info["entries"]:
-        info = info["entries"][0]
 
     duration = int(info.get("duration") or 0)
     if duration > MAX_TRACK_DURATION_SECONDS:
@@ -489,16 +618,16 @@ def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
         final_title = track.title_hint.strip()
         final_artist = track.artist_hint.strip()
     else:
-        raw_yt_title = info.get("track") or info.get("title") or track.title_hint or "Unknown Title"
-        raw_yt_artist = info.get("artist") or info.get("creator") or track.artist_hint
+        raw_src_title = info.get("track") or info.get("title") or track.title_hint or "Unknown Title"
+        raw_src_artist = info.get("artist") or info.get("creator") or track.artist_hint
         uploader = info.get("uploader") or info.get("channel")
         final_title, final_artist = parse_artist_and_title(
-            str(raw_yt_title),
-            str(raw_yt_artist) if raw_yt_artist else None,
+            str(raw_src_title),
+            str(raw_src_artist) if raw_src_artist else None,
             str(uploader) if uploader else None,
         )
 
-    target_url = info.get("webpage_url") or track.query_or_url
+    target_url = info.get("webpage_url") or info.get("url") or track.query_or_url
     outtmpl = str(Path(temp_dir) / "%(id)s.%(ext)s")
     ydl_opts: Dict[str, Any] = {
         "format": "bestaudio/best",
@@ -508,7 +637,8 @@ def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "default_search": "ytsearch1",
+        "default_search": "scsearch1",
+        "allowed_extractors": ALLOWED_EXTRACTORS,
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -527,11 +657,21 @@ def _download_mp3_sync(track: TrackRequest, temp_dir: str) -> Dict[str, Any]:
     }
     if ffmpeg_loc:
         ydl_opts["ffmpeg_location"] = ffmpeg_loc
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        dl_info = ydl.extract_info(target_url, download=True)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            dl_info = ydl.extract_info(target_url, download=True)
+    except Exception as exc:
+        if track.query_or_url.startswith("scsearch1:") or track.title_hint:
+            logger.info("SoundCloud download failed (%s); falling back to Audius", exc)
+            return _download_from_audius_sync(
+                final_title,
+                final_artist,
+                temp_dir,
+                cover_hint=track.cover_hint,
+                ffmpeg_loc=ffmpeg_loc,
+            )
+        raise
 
     if dl_info and "entries" in dl_info and dl_info["entries"]:
         dl_info = dl_info["entries"][0]
@@ -815,9 +955,10 @@ async def handle_start_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.effective_message.reply_text(
         "Music Vault Importer Ready!\n\n"
         "Send me:\n"
-        "- A public Spotify playlist/track URL (open.spotify.com/...)\n"
-        "- A YouTube video or playlist URL\n"
+        "- A public Spotify playlist/album/track URL (open.spotify.com/...)\n"
+        "- A SoundCloud, Bandcamp, Audius, archive.org, or direct .mp3/.m4a URL\n"
         "- Song names (one per line)\n\n"
+        "Note: YouTube links are disabled on the cloud server.\n"
         f"Large playlists are processed in batches of {BATCH_SIZE} with a 60s cooldown."
     )
 
@@ -829,12 +970,23 @@ async def handle_private_import_request(
     if not message or not message.text:
         return
 
+    if YOUTUBE_URL_RE.search(message.text):
+        await message.reply_text(
+            "YouTube extraction is disabled on the cloud server. "
+            "Please send a Spotify link, SoundCloud/Bandcamp/Audius/archive.org link, "
+            "direct .mp3/.m4a URL, or song name(s)."
+        )
+        return
+
     if _import_semaphore.locked():
         await message.reply_text("Another import is running. Your request is queued...")
 
     status_msg = await message.reply_text("Parsing your request...")
     try:
         tracks = await asyncio.to_thread(parse_import_request_sync, message.text)
+    except YouTubeDisabledError as exc:
+        await _safe_edit_status(status_msg, str(exc))
+        return
     except Exception as exc:
         logger.exception("Failed to parse request")
         await _safe_edit_status(status_msg, f"Could not parse request: {exc}")
@@ -843,7 +995,8 @@ async def handle_private_import_request(
     if not tracks:
         await _safe_edit_status(
             status_msg,
-            "No playable tracks found. Send a Spotify playlist URL, YouTube URL, or song name(s).",
+            "No playable tracks found. Send a Spotify URL, SoundCloud/Bandcamp/Audius/archive.org link, "
+            "direct .mp3/.m4a URL, or song name(s).",
         )
         return
 
