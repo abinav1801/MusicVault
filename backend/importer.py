@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from curl_cffi import requests as curl_requests
 import httpx
 import mutagen
 import yt_dlp
@@ -1025,15 +1026,31 @@ async def run_batched_import(
         raise
 
 
-def _extract_filename_from_response(resp: httpx.Response, original_url: str) -> str:
-    content_disp = resp.headers.get("content-disposition") or ""
+def _build_browser_headers(url: str) -> Dict[str, str]:
+    parsed = urllib.parse.urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+    headers = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if origin:
+        headers["Referer"] = origin
+        headers["Origin"] = origin.rstrip("/")
+    return headers
+
+
+def _extract_filename_from_headers(headers: Any, final_url: str, original_url: str) -> str:
+    content_disp = (headers.get("content-disposition") if headers else None) or ""
     match_utf8 = re.search(r"filename\*\s*=\s*UTF-8''([^;\r\n]+)", content_disp, re.IGNORECASE)
     if match_utf8:
         return Path(urllib.parse.unquote(match_utf8.group(1).strip().strip('"'))).name
     match_plain = re.search(r'filename\s*=\s*"?([^";\r\n]+)"?', content_disp, re.IGNORECASE)
     if match_plain:
         return Path(match_plain.group(1).strip()).name
-    final_path = urllib.parse.unquote(resp.url.path or urllib.parse.urlparse(original_url).path or "")
+    final_path = urllib.parse.unquote(
+        urllib.parse.urlparse(final_url or original_url).path or ""
+    )
     return Path(final_path).name or "download.bin"
 
 
@@ -1128,21 +1145,48 @@ def _safe_extract_zip_audio(zip_path: Path, extract_dir: Path) -> List[Path]:
 
 
 def _download_direct_url_sync(url: str, temp_dir: str) -> Tuple[Path, str]:
-    """Stream-download a direct HTTP/HTTPS URL into temp_dir and return (path, content_type)."""
-    headers = {"User-Agent": BROWSER_USER_AGENT}
+    """Stream-download a direct HTTP/HTTPS URL into temp_dir, with curl_cffi fallback on 403/503."""
+    headers = _build_browser_headers(url)
+    fallback_needed = False
+
     with httpx.Client(timeout=120.0, follow_redirects=True, headers=headers) as client:
         with client.stream("GET", url) as resp:
-            resp.raise_for_status()
-            content_type = resp.headers.get("content-type") or ""
-            filename = _extract_filename_from_response(resp, url)
-            # Sanitize filename to stay strictly inside temp_dir
-            safe_name = Path(filename).name or "download.bin"
-            dest_path = Path(temp_dir) / safe_name
-            with open(dest_path, "wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=64 * 1024):
-                    if chunk:
-                        f.write(chunk)
-    return dest_path, content_type
+            if resp.status_code in (403, 503):
+                logger.info("httpx got HTTP %d for %s; retrying with curl_cffi", resp.status_code, url)
+                fallback_needed = True
+            else:
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type") or ""
+                filename = _extract_filename_from_headers(resp.headers, str(resp.url), url)
+                safe_name = Path(filename).name or "download.bin"
+                dest_path = Path(temp_dir) / safe_name
+                with open(dest_path, "wb") as f:
+                    for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                return dest_path, content_type
+
+    if fallback_needed:
+        cffi_headers = {k: v for k, v in headers.items() if k != "User-Agent"}
+        cffi_resp = curl_requests.get(
+            url,
+            impersonate="chrome",
+            headers=cffi_headers,
+            allow_redirects=True,
+            timeout=60,
+        )
+        cffi_resp.raise_for_status()
+        content_type = (cffi_resp.headers.get("content-type") if cffi_resp.headers else None) or ""
+        filename = _extract_filename_from_headers(
+            cffi_resp.headers, str(getattr(cffi_resp, "url", "") or url), url
+        )
+        safe_name = Path(filename).name or "download.bin"
+        dest_path = Path(temp_dir) / safe_name
+        with open(dest_path, "wb") as f:
+            f.write(cffi_resp.content)
+        return dest_path, content_type
+
+    raise RuntimeError(f"Failed to download {url}")
 
 
 def _prepare_upload_audio_sync(
@@ -1185,6 +1229,133 @@ def _prepare_upload_audio_sync(
     return out_mp3, True
 
 
+async def _process_downloaded_archive_or_audio(
+    bot: Bot,
+    downloaded_path: Path,
+    content_type: str,
+    temp_root: Path,
+    status_msg: Optional[Message] = None,
+) -> Dict[str, Any]:
+    """Process a downloaded audio file or ZIP archive, upload to Telegram & Supabase, and summarize."""
+    succeeded = 0
+    skipped_duplicates = 0
+    failed: List[str] = []
+    total = 0
+
+    ct_clean = content_type.lower().split(";")[0].strip()
+    is_zip = zipfile.is_zipfile(downloaded_path) or (
+        downloaded_path.suffix.lower() == ".zip"
+        or ct_clean in {"application/zip", "application/x-zip-compressed"}
+    )
+
+    audio_files: List[Path] = []
+    if is_zip:
+        if not zipfile.is_zipfile(downloaded_path):
+            await _safe_edit_status(
+                status_msg,
+                "The file did not point to a valid audio file or ZIP archive.",
+            )
+            return {"total_tracks": 0, "succeeded": 0, "skipped_duplicates": 0, "failed": []}
+        extract_dir = temp_root / "extracted"
+        audio_files = await asyncio.to_thread(
+            _safe_extract_zip_audio, downloaded_path, extract_dir
+        )
+        if not audio_files:
+            await _safe_edit_status(
+                status_msg,
+                "No supported audio files (.mp3, .m4a, .flac, .ogg, .wav) found in the ZIP archive.",
+            )
+            return {"total_tracks": 0, "succeeded": 0, "skipped_duplicates": 0, "failed": []}
+        total = len(audio_files)
+        await _safe_edit_status(
+            status_msg,
+            f"Found {total} track(s) in archive, uploading...",
+        )
+    elif _is_valid_audio_file(downloaded_path, content_type):
+        audio_files = [downloaded_path]
+        total = 1
+    else:
+        await _safe_edit_status(
+            status_msg,
+            "The file did not point to a valid audio file or ZIP archive.",
+        )
+        return {"total_tracks": 0, "succeeded": 0, "skipped_duplicates": 0, "failed": []}
+
+    for idx, audio_path in enumerate(audio_files, start=1):
+        try:
+            title, artist, duration = await asyncio.to_thread(
+                _extract_mutagen_metadata, audio_path
+            )
+
+            is_dup = await asyncio.to_thread(is_duplicate_track, title, artist)
+            if is_dup:
+                logger.info("Skipping duplicate: %s - %s", title, artist)
+                skipped_duplicates += 1
+                await _safe_edit_status(
+                    status_msg,
+                    f"[{idx}/{total}] Skipped duplicate: {title} - {artist}",
+                )
+                continue
+
+            await _safe_edit_status(
+                status_msg,
+                f"[{idx}/{total}] Uploading: {title} - {artist}...",
+            )
+
+            upload_path, should_delete = await asyncio.to_thread(
+                _prepare_upload_audio_sync, audio_path, temp_root, title, artist
+            )
+            try:
+                sent_msg = await _send_audio_with_retry(
+                    bot,
+                    mp3_path=str(upload_path),
+                    title=title,
+                    artist=artist,
+                    duration=duration,
+                )
+            finally:
+                if should_delete and upload_path.exists():
+                    upload_path.unlink(missing_ok=True)
+
+            audio_meta = extract_audio_from_message(sent_msg)
+            if not audio_meta:
+                raise RuntimeError("Uploaded message did not return audio file_id")
+
+            await asyncio.to_thread(
+                upsert_song_to_supabase,
+                title=title,
+                artist=artist,
+                duration=duration or audio_meta["duration"],
+                file_id=audio_meta["file_id"],
+                file_unique_id=audio_meta["file_unique_id"],
+                cover_url=DEFAULT_COVER_URL,
+            )
+            succeeded += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Failed uploading %s", audio_path.name)
+            failed.append(f"{audio_path.name}: {exc}")
+
+        if idx < total:
+            await asyncio.sleep(random.uniform(1.5, 2.0))
+
+    summary = f"Uploaded {succeeded}/{total} track(s) to Music Vault"
+    if skipped_duplicates:
+        summary += f" ({skipped_duplicates} duplicate(s) skipped)"
+    summary += "."
+    if failed:
+        summary += "\n\nFailed:\n" + "\n".join(failed[:5])
+    await _safe_edit_status(status_msg, summary)
+    return {
+        "total_tracks": total,
+        "succeeded": succeeded,
+        "skipped_duplicates": skipped_duplicates,
+        "failed": failed,
+        "summary": summary,
+    }
+
+
 async def run_direct_url_import(
     bot: Bot,
     url: str,
@@ -1193,10 +1364,6 @@ async def run_direct_url_import(
     """Download a direct audio or ZIP URL, upload tracks to Telegram & Supabase, and clean up."""
     temp_dir_obj = tempfile.TemporaryDirectory(prefix="mv_direct_", dir=TEMP_BASE_DIR)
     temp_root = Path(temp_dir_obj.name)
-    succeeded = 0
-    skipped_duplicates = 0
-    failed: List[str] = []
-    total = 0
 
     try:
         async with _import_semaphore:
@@ -1204,119 +1371,9 @@ async def run_direct_url_import(
             downloaded_path, content_type = await asyncio.to_thread(
                 _download_direct_url_sync, url, str(temp_root)
             )
-
-            ct_clean = content_type.lower().split(";")[0].strip()
-            is_zip = zipfile.is_zipfile(downloaded_path) or (
-                downloaded_path.suffix.lower() == ".zip"
-                or ct_clean in {"application/zip", "application/x-zip-compressed"}
+            return await _process_downloaded_archive_or_audio(
+                bot, downloaded_path, content_type, temp_root, status_msg=status_msg
             )
-
-            audio_files: List[Path] = []
-            if is_zip:
-                if not zipfile.is_zipfile(downloaded_path):
-                    await _safe_edit_status(
-                        status_msg,
-                        "The URL did not point to a valid audio file or ZIP archive.",
-                    )
-                    return {"total_tracks": 0, "succeeded": 0, "skipped_duplicates": 0, "failed": []}
-                extract_dir = temp_root / "extracted"
-                audio_files = await asyncio.to_thread(
-                    _safe_extract_zip_audio, downloaded_path, extract_dir
-                )
-                if not audio_files:
-                    await _safe_edit_status(
-                        status_msg,
-                        "No supported audio files (.mp3, .m4a, .flac, .ogg, .wav) found in the ZIP archive.",
-                    )
-                    return {"total_tracks": 0, "succeeded": 0, "skipped_duplicates": 0, "failed": []}
-                total = len(audio_files)
-                await _safe_edit_status(
-                    status_msg,
-                    f"Found {total} track(s) in archive, uploading...",
-                )
-            elif _is_valid_audio_file(downloaded_path, content_type):
-                audio_files = [downloaded_path]
-                total = 1
-            else:
-                await _safe_edit_status(
-                    status_msg,
-                    "The URL did not point to a valid audio file or ZIP archive.",
-                )
-                return {"total_tracks": 0, "succeeded": 0, "skipped_duplicates": 0, "failed": []}
-
-            for idx, audio_path in enumerate(audio_files, start=1):
-                try:
-                    title, artist, duration = await asyncio.to_thread(
-                        _extract_mutagen_metadata, audio_path
-                    )
-
-                    is_dup = await asyncio.to_thread(is_duplicate_track, title, artist)
-                    if is_dup:
-                        logger.info("Skipping duplicate: %s - %s", title, artist)
-                        skipped_duplicates += 1
-                        await _safe_edit_status(
-                            status_msg,
-                            f"[{idx}/{total}] Skipped duplicate: {title} - {artist}",
-                        )
-                        continue
-
-                    await _safe_edit_status(
-                        status_msg,
-                        f"[{idx}/{total}] Uploading: {title} - {artist}...",
-                    )
-
-                    upload_path, should_delete = await asyncio.to_thread(
-                        _prepare_upload_audio_sync, audio_path, temp_root, title, artist
-                    )
-                    try:
-                        sent_msg = await _send_audio_with_retry(
-                            bot,
-                            mp3_path=str(upload_path),
-                            title=title,
-                            artist=artist,
-                            duration=duration,
-                        )
-                    finally:
-                        if should_delete and upload_path.exists():
-                            upload_path.unlink(missing_ok=True)
-
-                    audio_meta = extract_audio_from_message(sent_msg)
-                    if not audio_meta:
-                        raise RuntimeError("Uploaded message did not return audio file_id")
-
-                    await asyncio.to_thread(
-                        upsert_song_to_supabase,
-                        title=title,
-                        artist=artist,
-                        duration=duration or audio_meta["duration"],
-                        file_id=audio_meta["file_id"],
-                        file_unique_id=audio_meta["file_unique_id"],
-                        cover_url=DEFAULT_COVER_URL,
-                    )
-                    succeeded += 1
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.exception("Failed uploading %s", audio_path.name)
-                    failed.append(f"{audio_path.name}: {exc}")
-
-                if idx < total:
-                    await asyncio.sleep(random.uniform(1.5, 2.0))
-
-        summary = f"Uploaded {succeeded}/{total} track(s) to Music Vault"
-        if skipped_duplicates:
-            summary += f" ({skipped_duplicates} duplicate(s) skipped)"
-        summary += "."
-        if failed:
-            summary += "\n\nFailed:\n" + "\n".join(failed[:5])
-        await _safe_edit_status(status_msg, summary)
-        return {
-            "total_tracks": total,
-            "succeeded": succeeded,
-            "skipped_duplicates": skipped_duplicates,
-            "failed": failed,
-            "summary": summary,
-        }
     except asyncio.CancelledError:
         logger.info("Direct URL import task cancelled cleanly on shutdown.")
         await _safe_edit_status(status_msg, "Import cancelled due to server shutdown.")
@@ -1324,7 +1381,41 @@ async def run_direct_url_import(
     except Exception as exc:
         logger.exception("Direct URL import failed for %s", url)
         await _safe_edit_status(status_msg, f"Direct URL import failed: {exc}")
-        return {"total_tracks": total, "succeeded": succeeded, "failed": [str(exc)]}
+        return {"total_tracks": 0, "succeeded": 0, "failed": [str(exc)]}
+    finally:
+        temp_dir_obj.cleanup()
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+async def run_direct_attachment_import(
+    bot: Bot,
+    file_id: str,
+    file_name: str,
+    mime_type: str,
+    status_msg: Optional[Message] = None,
+) -> Dict[str, Any]:
+    """Download a Telegram document/audio attachment, upload tracks to channel & Supabase, and clean up."""
+    temp_dir_obj = tempfile.TemporaryDirectory(prefix="mv_attach_", dir=TEMP_BASE_DIR)
+    temp_root = Path(temp_dir_obj.name)
+
+    try:
+        async with _import_semaphore:
+            await _safe_edit_status(status_msg, f"Downloading attachment ({file_name})...")
+            safe_name = Path(file_name).name or "attachment.bin"
+            dest_path = temp_root / safe_name
+            tg_file = await bot.get_file(file_id)
+            await tg_file.download_to_drive(custom_path=str(dest_path))
+            return await _process_downloaded_archive_or_audio(
+                bot, dest_path, mime_type, temp_root, status_msg=status_msg
+            )
+    except asyncio.CancelledError:
+        logger.info("Direct attachment import task cancelled cleanly on shutdown.")
+        await _safe_edit_status(status_msg, "Import cancelled due to server shutdown.")
+        raise
+    except Exception as exc:
+        logger.exception("Direct attachment import failed for %s", file_name)
+        await _safe_edit_status(status_msg, f"Attachment import failed: {exc}")
+        return {"total_tracks": 0, "succeeded": 0, "failed": [str(exc)]}
     finally:
         temp_dir_obj.cleanup()
         shutil.rmtree(temp_root, ignore_errors=True)
@@ -1404,6 +1495,51 @@ async def handle_private_import_request(
     await task
 
 
+async def handle_private_attachment_request(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.effective_message
+    if not message:
+        return
+
+    attachment = message.document or message.audio
+    if not attachment:
+        return
+
+    mime_type = (getattr(attachment, "mime_type", None) or "").strip()
+    default_name = "audio.mp3" if message.audio else "attachment.bin"
+    file_name = (getattr(attachment, "file_name", None) or default_name).strip()
+    ext = Path(file_name).suffix.lower()
+
+    is_supported = (
+        ext in (DIRECT_AUDIO_EXTENSIONS | {".zip"})
+        or mime_type.lower().startswith("audio/")
+        or mime_type.lower() in {"application/zip", "application/x-zip-compressed"}
+    )
+    if not is_supported:
+        await message.reply_text(
+            "Unsupported attachment type. Please send an .mp3, .m4a, .flac, .ogg, .wav, or .zip file."
+        )
+        return
+
+    if _import_semaphore.locked():
+        await message.reply_text("Another import is running. Your request is queued...")
+
+    status_msg = await message.reply_text(f"Processing {file_name}...")
+    task = asyncio.create_task(
+        run_direct_attachment_import(
+            context.bot,
+            attachment.file_id,
+            file_name,
+            mime_type,
+            status_msg=status_msg,
+        )
+    )
+    _active_import_tasks.add(task)
+    task.add_done_callback(_active_import_tasks.discard)
+    await task
+
+
 def register_importer_handlers(application: Application) -> None:
     """Register private-message song/playlist importer handlers on the Telegram app."""
     application.add_handler(
@@ -1411,6 +1547,12 @@ def register_importer_handlers(application: Application) -> None:
     )
     application.add_handler(
         CommandHandler("help", handle_start_command, filters=filters.ChatType.PRIVATE)
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & (filters.Document.ALL | filters.AUDIO),
+            handle_private_attachment_request,
+        )
     )
     application.add_handler(
         MessageHandler(
