@@ -138,6 +138,11 @@ _SUFFIX_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 _TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*topic$", re.IGNORECASE)
+_SITE_WATERMARK_RE = re.compile(
+    r"\s*[\(\[]\s*(?:[^)\]]*\.(?:com|net|org|in|dev|cc|io|me|info|biz|co(?:\.[a-z]{2})?)"
+    r"|koshalworld|masstamilan|pagalworld|pagalnew|djpunjab|mr-jatt)[^)\]]*[\)\]]",
+    re.IGNORECASE,
+)
 _FROM_SUFFIX_RE = re.compile(
     r"\s*(?:\(\s*from\s+[^)]*\)|\[\s*from\s+[^\]]*\]|-\s*from\s+[\"']?.*$)",
     re.IGNORECASE,
@@ -235,6 +240,16 @@ def find_existing_song_sync(track: TrackRequest) -> Optional[Dict[str, Any]]:
                 return row
 
     return None
+
+
+def is_duplicate_track(title: str, artist: str) -> bool:
+    """Check Supabase songs table for an existing track matching normalized (title, artist)."""
+    return (
+        find_existing_song_sync(
+            TrackRequest(query_or_url="", title_hint=title, artist_hint=artist)
+        )
+        is not None
+    )
 
 
 def chunk_tracks(
@@ -1081,9 +1096,12 @@ def _extract_mutagen_metadata(audio_path: Path) -> Tuple[str, str, int]:
         return None
 
     tag_title = _first_tag(easy, ("title",))
+    if tag_title:
+        tag_title = " ".join(_SITE_WATERMARK_RE.sub("", tag_title).split()).strip() or None
     tag_artist = _first_tag(easy, ("artist", "albumartist", "performer"))
 
-    stem_clean = re.sub(r"[_]+", " ", audio_path.stem).strip()
+    stem_clean = re.sub(r"[_]+", " ", audio_path.stem)
+    stem_clean = " ".join(_SITE_WATERMARK_RE.sub("", stem_clean).split()).strip()
     fallback_title, fallback_artist = parse_artist_and_title(stem_clean)
 
     final_title = tag_title or fallback_title
